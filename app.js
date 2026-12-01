@@ -1232,7 +1232,7 @@ function renderMemos() {
   grid.innerHTML = list.map(m => `
     <div class="memo-card" data-id="${m.id}">
       <canvas width="400" height="300"></canvas>
-      <div class="meta"><b>${esc(m.title || '제목 없는 메모')}</b><p>${esc(m.text || '')}</p><p>${fmtDate(m.date)}</p></div>
+      <div class="meta"><b>${esc(m.title || '제목 없는 메모')}</b>${(m.updatedAt || 0) > (settings.lastSync || 0) ? '<p style="color:var(--warn)">⏳ 동기화 대기</p>' : ''}<p>${esc(m.text || '')}</p><p>${fmtDate(m.date)}</p></div>
     </div>`).join('');
   list.forEach((m, i) => renderThumb(grid.children[i].querySelector('canvas'), m));
 }
@@ -1318,7 +1318,16 @@ const Ink = {
     $('#penOnly').checked = this.penOnly; L.classList.toggle('pen-only', this.penOnly);
     $('#penOnly').onchange = e => { this.penOnly = e.target.checked; localStorage.setItem('penOnly', this.penOnly ? '1' : '0'); L.classList.toggle('pen-only', this.penOnly); };
     $('#addPage').onclick = () => { this.height += PAGE_H; this.resize(); this.redraw(); this.dirtyInk(); };
-    $('#memoBack').onclick = () => this.close();
+    // ✓ 저장: 기기에 저장 → 바로 Drive 동기화 (연결이 끊겨 있으면 로그인 창을 띄워 연결부터)
+    $('#memoBack').onclick = () => {
+      this.close();
+      if (!settings.clientId) return;
+      if (G.valid()) syncAll({ quiet: false });
+      else { toast('Google 연결 후 Drive에 올립니다…'); loginAndSync(); }
+    };
+    $('#memoExit').onclick = () => this.discard();
+    // 핸드폰 '뒤로' 버튼 = 저장하고 닫기
+    window.addEventListener('popstate', () => { if (this.open_) this.close(true); });
     $('#memoDelete').onclick = () => { if (confirm('이 메모를 삭제할까요?')) { const id = this.memo.id; this.open_ = false; $('#memoEditor').classList.add('hidden'); if (state.items[id]) removeItem(id); else render(); } };
     $('#memoPng').onclick = () => this.savePng();
     $('#memoTitle').oninput = $('#memoText').oninput = () => { this.autoGrow(); this.dirtyMeta(); };
@@ -1339,7 +1348,10 @@ const Ink = {
   openMemo(m) {
     if (!m) m = { id: uid(), type: 'memo', title: '', text: '', date: currentView === 'calendar' ? selectedDate : ymd(new Date()), height: PAGE_H, strokes: [], inkFileId: '', inkUpdatedAt: 0, inkLocalAt: 0, inkSyncedAt: 0, isNew: true };
     this.memo = m; this.strokes = structuredClone(m.strokes || []); this.redoStack = []; this.height = m.height || PAGE_H;
-    this.changed = false;
+    this.changed = false; this.inkChanged = false;
+    // '나가기(저장 안 함)'용: 열 때 상태를 기억
+    this.orig = structuredClone(m); this.wasNew = !!m.isNew; this.savedOnce = false; this.inkTouched = false;
+    history.pushState({ memo: true }, '');
     $('#memoTitle').value = m.title || ''; $('#memoText').value = m.text || '';
     $('#memoEditor').classList.remove('hidden'); this.open_ = true;
     $('#editorBody').scrollTop = 0;
@@ -1390,7 +1402,7 @@ const Ink = {
   },
   undo() { if (!this.strokes.length) return; this.redoStack.push(this.strokes.pop()); this.redraw(); this.dirtyInk(); },
   redo() { if (!this.redoStack.length) return; this.strokes.push(this.redoStack.pop()); this.redraw(); this.dirtyInk(); },
-  dirtyInk() { this.inkChanged = true; this.dirtyMeta(); },
+  dirtyInk() { this.inkChanged = true; this.inkTouched = true; this.dirtyMeta(); },
   dirtyMeta() { this.changed = true; clearTimeout(this._t); this._t = setTimeout(() => this.save(true), 1500); },
   save(silent) {
     clearTimeout(this._t);
@@ -1400,13 +1412,36 @@ const Ink = {
     if (this.inkChanged) { m.strokes = structuredClone(this.strokes); m.inkLocalAt = m.inkUpdatedAt = Date.now(); }
     const empty = !m.title && !m.text && !m.strokes.length;
     if (empty && this.memo.isNew) return;   // 아무것도 안 쓴 새 메모는 저장 안 함
-    this.memo = m; this.changed = false; this.inkChanged = false;
+    this.memo = m; this.changed = false; this.inkChanged = false; this.savedOnce = true;
     upsert(m, { silent });
   },
-  close() {
+  close(fromBack) {
     this.save(true);
+    this.hide(fromBack);
+  },
+  hide(fromBack) {
+    clearTimeout(this._t);
     this.open_ = false; $('#memoEditor').classList.add('hidden');
+    if (!fromBack && history.state?.memo) history.back();
     render();
+  },
+  // 저장하지 않고 나가기: 이번에 고친 내용을 버리고 열기 전 상태로 되돌림 (자동 저장된 것까지)
+  discard() {
+    clearTimeout(this._t);
+    const touched = this.changed || this.savedOnce;
+    if (touched && !confirm('저장하지 않고 나갈까요?\n이번에 쓰거나 고친 내용은 사라집니다.')) return;
+    if (this.savedOnce) {
+      const id = this.orig.id;
+      if (this.wasNew) removeItem(id);                       // 새 메모였으면 없던 일로
+      else {
+        const o = { ...structuredClone(this.orig), updatedAt: Date.now() };
+        if (this.inkTouched) o.inkLocalAt = o.inkUpdatedAt = Date.now();   // 원래 손글씨로 다시 동기화
+        state.items[id] = o; persist();
+      }
+    }
+    this.changed = false; this.inkChanged = false;
+    this.hide();
+    if (touched) toast('저장하지 않고 나왔습니다');
   },
   pngBlob() {
     const off = document.createElement('canvas'); off.width = PAGE_W * RES; off.height = this.height * RES;

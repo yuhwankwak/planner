@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="styles.css?v=9">
+<link rel="stylesheet" href="styles.css?v=10">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -145,7 +145,8 @@
 <!-- 메모 편집기 (전체 화면) -->
 <div id="memoEditor" class="editor hidden">
   <div class="editor-bar">
-    <button id="memoBack" class="ghost">‹ 저장</button>
+    <button id="memoExit" class="ghost" title="저장하지 않고 나가기">✕ 나가기</button>
+    <button id="memoBack" class="primary" title="저장하고 닫기">✓ 저장</button>
     <input id="memoTitle" placeholder="제목" autocomplete="off">
     <button id="memoPng" class="ghost" title="PNG 이미지로 저장">🖼️</button>
     <button id="memoDelete" class="ghost danger" title="삭제">🗑️</button>
@@ -255,6 +256,6 @@
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
