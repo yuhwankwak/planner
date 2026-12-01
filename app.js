@@ -765,7 +765,7 @@ function renderAgenda() {
       ev.map(e => `<div class="agenda-item" data-event="${e.id}"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>`).join('') +
       tasks.map(t => {
         const real = t.due === day;
-        return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${t.done && real ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real ? `<span class="dd">${ddayLabel(t.due)}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
+        return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}>${real ? `<input type="checkbox" class="tcheck" ${t.done ? 'checked' : ''} title="완료">` : '<span class="tcheck-ph"></span>'}<span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${t.done && real ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real ? `<span class="dd">${ddayLabel(t.due)}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
       }).join('') +
       memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
     const d = parseYmd(day);
@@ -786,6 +786,7 @@ $('#agendaList').addEventListener('click', e => {
   if (Date.now() < suppressClickUntil) return;
   const dh = e.target.closest('.agenda-date');
   if (dh) { selectedDate = dh.dataset.date; const dd = parseYmd(selectedDate); calCursor = new Date(dd.getFullYear(), dd.getMonth(), 1); renderCalendar(); return; }
+  if (e.target.classList.contains('tcheck')) { const t = state.items[e.target.closest('[data-task]').dataset.task]; if (t) toggleTask(t, e.target.checked); return; }
   const it = e.target.closest('.agenda-item'); if (!it) return;
   if (it.dataset.event) openEvent(state.items[it.dataset.event]);
   else if (it.dataset.task) openTask(state.items[it.dataset.task]);
@@ -1029,7 +1030,7 @@ function openTask(t, due = '') {
   editingTask = t;
   const f = $('#taskForm');
   f.title.value = t?.title || ''; f.due.value = t ? t.due || '' : due; f.priority.value = String(t?.priority || 0); f.note.value = t?.note || '';
-  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday; f.gantt.checked = !!t?.gantt;
+  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday; f.gantt.checked = !!t?.gantt; f.done.checked = !!t?.done;
   taskRepeat.set(t?.repeat);
   f.time.value = t?.time || '';
   taskMode.set(!t?.time); $('#taskDialog').classList.toggle('date-only', !t?.time);
@@ -1060,6 +1061,9 @@ $('#taskDialog').addEventListener('close', () => {
     }
     t.repeat = r; t.done = false;
   } else { t.repeat = null; t.repeatStart = ''; }
+  const wantDone = f.done.checked;
+  if (wantDone && !(editingTask?.done)) { t.done = false; toggleTask(t, true); return; }   // 완료 체크 (루틴은 다음 날짜로)
+  if (!wantDone) t.done = false;
   upsert(t);
   if (r) toast(`🔁 ${repeatLabel(r)} 루틴 · 다음: ${fmtDate(t.due)}`);
 });
@@ -1125,7 +1129,7 @@ function renderGantt() {
     } else inner = `<span class="h h-l"></span>${bw < 100 ? '' : label}<span class="h h-r"></span>`;
     const outside = routine || bw < 100;   // 루틴·짧은 막대는 제목을 막대 오른쪽에
     const tip = routine ? `${s} ~ ${e || '계속'}` : (s === e ? e : `${s} ~ ${e}`);
-    return `<div class="g-row"><div class="g-name" style="width:${name}px" data-open="${t.id}"><span>${routine ? '🔁 ' : ''}${esc(t.title)}</span><button class="g-x" data-unpin="${t.id}" title="간트에서 빼기">✕</button></div>` +
+    return `<div class="g-row"><div class="g-name" style="width:${name}px" data-open="${t.id}"><input type="checkbox" class="tcheck" data-done="${t.id}" ${t.done ? 'checked' : ''} title="완료"><span>${routine ? '🔁 ' : ''}${esc(t.title)}</span><button class="g-x" data-unpin="${t.id}" title="간트에서 빼기">✕</button></div>` +
       `<div class="g-track" style="width:${W}px"><div class="${cls}" data-gid="${t.id}" style="left:${si * col + 2}px;width:${bw}px" title="${esc(t.title)} (${tip})">${inner}</div>` +
       (outside && si * col + bw + 8 < W - 120 ? `<span class="glabel" style="left:${si * col + bw + 8}px">${label}</span>` : '') + `</div></div>`;
   }).join('');
@@ -1144,6 +1148,7 @@ $('#ganttAdd').onclick = () => { openTask(null, ymd(new Date())); $('#taskForm')
 $('#gantt').addEventListener('click', e => {
   const x = e.target.closest('[data-unpin]');
   if (x) { e.stopPropagation(); const t = state.items[x.dataset.unpin]; upsert({ ...t, gantt: false }); toast(`'${t.title}' 을(를) 간트에서 뺐습니다 (할 일은 그대로)`); return; }
+  if (e.target.matches('[data-done]')) { e.stopPropagation(); const t = state.items[e.target.dataset.done]; if (t) toggleTask(t, e.target.checked); return; }
   if (e.target.closest('[data-pick]')) return openPicker();
   const n = e.target.closest('[data-open]'); if (n) openTask(state.items[n.dataset.open]);
 });

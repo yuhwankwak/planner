@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="styles.css?v=10">
+<link rel="stylesheet" href="styles.css?v=11">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -213,6 +213,7 @@
     <h3>할 일</h3>
     <input name="title" placeholder="할 일" required autocomplete="off">
     <div class="toggles">
+      <label class="tchip done-chip"><input type="checkbox" name="done"><span>✅ 완료</span></label>
       <label class="tchip"><input type="checkbox" name="dday"><span>🎯 D-Day 표시</span></label>
       <label class="tchip"><input type="checkbox" name="gantt"><span>📊 간트 차트에 표시</span></label>
     </div>
@@ -256,6 +257,6 @@
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=10"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>
