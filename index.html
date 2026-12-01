@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=9">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -70,6 +70,8 @@
     <form id="quickTask" class="quick card">
       <input id="quickTaskInput" placeholder="할 일을 입력하고 Enter" autocomplete="off">
       <input type="date" id="quickTaskDue" title="마감일">
+      <label class="tchip small" title="D-Day 표시"><input type="checkbox" id="quickDday"><span>🎯 D-Day</span></label>
+      <label class="tchip small" title="간트 차트에 표시"><input type="checkbox" id="quickGantt"><span>📊 간트</span></label>
       <button class="primary">추가</button>
     </form>
     <div class="filters">
@@ -92,7 +94,8 @@
       </select>
       <label class="check small"><input type="checkbox" id="ganttDone"> 완료 포함</label>
       <span class="spacer"></span>
-      <button id="ganttAdd" class="primary">+ 할 일</button>
+      <button id="ganttPick">☑ 할 일 선택</button>
+      <button id="ganttAdd" class="primary">+ 새 할 일</button>
     </div>
     <div class="gantt card"><div id="gantt" class="gantt-scroll"></div></div>
     <p class="muted small" id="ganttNote"></p>
@@ -208,6 +211,10 @@
   <form method="dialog" id="taskForm">
     <h3>할 일</h3>
     <input name="title" placeholder="할 일" required autocomplete="off">
+    <div class="toggles">
+      <label class="tchip"><input type="checkbox" name="dday"><span>🎯 D-Day 표시</span></label>
+      <label class="tchip"><input type="checkbox" name="gantt"><span>📊 간트 차트에 표시</span></label>
+    </div>
     <div class="modes" data-for="task">
       <button type="button" data-mode="time">⏰ 시간 지정</button>
       <button type="button" data-mode="date">📅 날짜만</button>
@@ -220,7 +227,6 @@
         <select name="priority"><option value="0">보통</option><option value="1">중요</option><option value="2">매우 중요</option></select>
       </label>
     </div>
-    <label class="check dday-check"><input type="checkbox" name="dday"> 🎯 D-Day로 표시 <small class="muted">(달력 위에 D-3처럼 남은 날 표시)</small></label>
     <div class="alarm-box" id="taskAlarm"></div>
     <div class="repeat-box" id="taskRepeat"></div>
     <textarea name="note" placeholder="메모" rows="3"></textarea>
@@ -233,7 +239,22 @@
   </form>
 </dialog>
 
+<!-- 간트에 표시할 할 일 선택 -->
+<dialog id="pickDialog">
+  <form method="dialog">
+    <h3>간트 차트에 표시할 할 일</h3>
+    <p class="muted small">체크한 할 일만 간트 차트에 나옵니다. 날짜가 없는 할 일은 오늘 날짜로 들어갑니다.</p>
+    <div id="pickList" class="pick-list"></div>
+    <div class="row end">
+      <button type="button" id="pickAll" class="ghost">전체 선택</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>취소</button>
+      <button value="save" class="primary">적용</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast"></div>
-<script src="app.js"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

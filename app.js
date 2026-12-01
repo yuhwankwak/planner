@@ -398,7 +398,7 @@ const Drive = {
 
 /* ---------- 스프레드시트 DB (할 일 · 메모) ---------- */
 const COLS = {
-  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday'],
+  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday', 'gantt'],
   memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted']
 };
 const TYPE_OF = { tasks: 'task', memos: 'memo' };
@@ -439,7 +439,7 @@ const Sheet = {
           o.repeatStart = String(o.repeatStart || ''); o.lastDone = String(o.lastDone || '');
           try { o.alarm = o.alarm ? JSON.parse(o.alarm) : null; } catch { o.alarm = null; }
           o.time = String(o.time || ''); o.gcalId = String(o.gcalId || ''); o.calDirty = o.calDirty === true || o.calDirty === 'TRUE';
-          o.start = String(o.start || ''); o.dday = o.dday === true || o.dday === 'TRUE';
+          o.start = String(o.start || ''); o.dday = o.dday === true || o.dday === 'TRUE'; o.gantt = o.gantt === true || o.gantt === 'TRUE';
         }
         else { o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; }
         for (const k of ['title', 'note', 'text', 'due', 'date', 'inkFileId']) if (k in o) o[k] = String(o[k]);
@@ -1009,7 +1009,8 @@ function toggleTask(t, done) {
 $('#quickTask').addEventListener('submit', e => {
   e.preventDefault();
   const title = $('#quickTaskInput').value.trim(); if (!title) return;
-  upsert({ id: uid(), type: 'task', title, due: $('#quickTaskDue').value, done: false, priority: 0, note: '' });
+  const dday = $('#quickDday').checked, gantt = $('#quickGantt').checked;
+  upsert({ id: uid(), type: 'task', title, due: $('#quickTaskDue').value || (dday || gantt ? ymd(new Date()) : ''), done: false, priority: 0, note: '', dday, gantt });
   $('#quickTaskInput').value = ''; $('#quickTaskInput').focus();
 });
 $$('.filters .chip').forEach(c => c.onclick = () => { taskFilter = c.dataset.filter; $$('.filters .chip').forEach(x => x.classList.toggle('active', x === c)); renderTasks(); });
@@ -1028,7 +1029,7 @@ function openTask(t, due = '') {
   editingTask = t;
   const f = $('#taskForm');
   f.title.value = t?.title || ''; f.due.value = t ? t.due || '' : due; f.priority.value = String(t?.priority || 0); f.note.value = t?.note || '';
-  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday;
+  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday; f.gantt.checked = !!t?.gantt;
   taskRepeat.set(t?.repeat);
   f.time.value = t?.time || '';
   taskMode.set(!t?.time); $('#taskDialog').classList.toggle('date-only', !t?.time);
@@ -1043,8 +1044,8 @@ $('#taskDialog').addEventListener('close', () => {
   const t = editingTask ? { ...editingTask } : { id: uid(), type: 'task', done: false };
   Object.assign(t, { title: f.title.value.trim() || '(제목 없음)', due: f.due.value, priority: Number(f.priority.value), note: f.note.value });
   t.time = taskMode.dateOnly ? '' : f.time.value;
-  t.dday = f.dday.checked;
-  if ((t.dday || f.start.value) && !t.due) t.due = f.start.value || ymd(new Date());
+  t.dday = f.dday.checked; t.gantt = f.gantt.checked;
+  if ((t.dday || t.gantt || f.start.value) && !t.due) t.due = f.start.value || ymd(new Date());
   t.start = f.start.value && f.start.value <= t.due ? f.start.value : '';
   t.alarm = taskAlarm.get();
   if (t.alarm.mode !== 'off' && !t.due) t.due = ymd(new Date());
@@ -1065,59 +1066,119 @@ $('#taskDialog').addEventListener('close', () => {
 $('#taskDelete').onclick = () => { if (editingTask && confirm('이 할 일을 삭제할까요?')) { removeItem(editingTask.id); $('#taskDialog').close('deleted'); } };
 
 /* ---------- 간트 차트 ---------- */
+// 간트에는 '📊 간트 차트에 표시'를 켠 할 일만 나옴
 let ganttStart = addDays(ymd(new Date()), -3);
-const gDims = () => window.innerWidth < 600 ? { col: 28, name: 110 } : { col: 36, name: 210 };
+const gDims = () => window.innerWidth < 600 ? { col: 28, name: 120 } : { col: 36, name: 220 };
+// 반복 루틴의 전체 기간: 반복 시작일 ~ 종료일(없으면 계속 = null)
+function routineSpan(t) {
+  const r = t.repeat, s = t.repeatStart && t.repeatStart <= t.due ? t.repeatStart : t.due;
+  if (r.endType === 'until' && r.until) return { s, e: r.until < s ? s : r.until };
+  if (r.endType === 'count' && r.count) {
+    let d = s, n = 0, last = s;
+    for (let i = 0; i < 3660 && n < r.count; i++, d = addDays(d, 1)) if (occursOn(r, s, d)) { n++; last = d; }
+    return { s, e: last };
+  }
+  return { s, e: null };
+}
+function ganttRows(withDone) {
+  return live('task').filter(t => t.gantt && t.due && (withDone || !t.done)).map(t => {
+    if (t.repeat?.freq) { const { s, e } = routineSpan(t); return { t, s, e, routine: true }; }
+    return { t, s: t.start && t.start <= t.due ? t.start : t.due, e: t.due, routine: false };
+  });
+}
 function renderGantt() {
   const span = +$('#ganttSpan').value, { col, name } = gDims();
   const days = [...Array(span)].map((_, i) => addDays(ganttStart, i)), end = days[span - 1];
   const today = ymd(new Date());
-  const all = live('task');
-  const rows = all.filter(t => t.due && ($('#ganttDone').checked || !t.done))
-    .map(t => ({ t, s: t.start && t.start <= t.due ? t.start : t.due, e: t.due }))
-    .filter(r => r.e >= ganttStart && r.s <= end)
-    .sort((a, b) => a.s.localeCompare(b.s) || a.e.localeCompare(b.e));
+  const rows = ganttRows($('#ganttDone').checked)
+    .filter(r => (r.e === null || r.e >= ganttStart) && r.s <= end)
+    .sort((a, b) => a.s.localeCompare(b.s) || (a.e || '9').localeCompare(b.e || '9'));
   const W = span * col;
-  // 머리줄: 월 + 날짜
   let head = `<div class="g-row g-head"><div class="g-name" style="width:${name}px">할 일</div><div class="g-track" style="width:${W}px">`;
   days.forEach((d, i) => { if (i === 0 || d.endsWith('-01')) head += `<span class="g-month" style="left:${i * col + 4}px">${+d.slice(5, 7)}월</span>`; });
   head += `<div class="g-days" style="padding-top:16px">${days.map(d => {
     const dw = parseYmd(d).getDay();
     return `<div style="width:${col}px" class="${dw === 0 ? 'sun' : dw === 6 ? 'sat' : ''} ${d === today ? 'today' : ''}">${+d.slice(8)}<small>${DOW[dw]}</small></div>`;
   }).join('')}</div></div></div>`;
-  // 주말 음영 + 오늘 선 (모든 줄에 걸침)
   let cols = '';
   days.forEach((d, i) => { const dw = parseYmd(d).getDay(); if (dw === 0 || dw === 6) cols += `<div class="g-col we" style="left:${name + i * col}px;width:${col}px"></div>`; });
   const ti = daysBetween(ganttStart, today);
   if (ti >= 0 && ti < span) cols += `<div class="g-col now" style="left:${name + ti * col + col / 2}px"></div>`;
-  // 막대
-  const body = rows.map(({ t, s, e }) => {
-    const si = Math.max(0, daysBetween(ganttStart, s)), ei = Math.min(span - 1, daysBetween(ganttStart, e));
-    const cls = ['gbar', t.priority ? 'p' + t.priority : '', t.done ? 'done' : '', s === e ? 'single' : '', s < ganttStart ? 'cut-l' : '', e > end ? 'cut-r' : ''].join(' ');
-    const label = `${t.dday ? ddayLabel(t.due) + ' · ' : ''}${t.repeat?.freq ? '🔁 ' : ''}${esc(t.title)}`;
-    const bw = (ei - si + 1) * col - 4, narrow = bw < 100;   // 짧은 막대는 제목을 막대 오른쪽에 표시
-    return `<div class="g-row"><div class="g-name" style="width:${name}px" data-open="${t.id}"><span>${esc(t.title)}</span></div>` +
-      `<div class="g-track" style="width:${W}px"><div class="${cls}" data-gid="${t.id}" style="left:${si * col + 2}px;width:${bw}px" title="${esc(t.title)} (${s === e ? e : s + ' ~ ' + e})">` +
-      `<span class="h h-l"></span>${narrow ? '' : label}<span class="h h-r"></span></div>` +
-      (narrow ? `<span class="glabel" style="left:${si * col + bw + 8}px">${label}</span>` : '') + `</div></div>`;
+
+  const body = rows.map(({ t, s, e, routine }) => {
+    const eVis = e === null || e > end ? end : e;
+    const si = Math.max(0, daysBetween(ganttStart, s)), ei = Math.min(span - 1, daysBetween(ganttStart, eVis));
+    const bw = (ei - si + 1) * col - 4;
+    const cls = ['gbar', routine ? 'routine' : (t.priority ? 'p' + t.priority : ''), t.done ? 'done' : '', s === e ? 'single' : '', s < ganttStart ? 'cut-l' : '', (e === null || e > end) ? 'cut-r' : ''].join(' ');
+    const label = `${t.dday ? ddayLabel(t.due) + ' · ' : ''}${routine ? '🔁 ' + esc(repeatLabel(t.repeat)) + ' · ' : ''}${esc(t.title)}`;
+    let inner;
+    if (routine) {
+      // 반복되는 날마다 점: 지난 회차 / 이번 차례(주황) / 앞으로
+      let dots = '';
+      for (let i = si; i <= ei; i++) {
+        const d = days[i];
+        if (!occursOn(t.repeat, s, d)) continue;
+        const k = d < t.due ? 'past' : d === t.due ? 'next' : '';
+        dots += `<span class="gdot ${k}" style="left:${(i - si) * col + col / 2 - 2}px"></span>`;
+      }
+      inner = `<span class="h h-l"></span>${dots}<span class="h h-r"></span>`;
+    } else inner = `<span class="h h-l"></span>${bw < 100 ? '' : label}<span class="h h-r"></span>`;
+    const outside = routine || bw < 100;   // 루틴·짧은 막대는 제목을 막대 오른쪽에
+    const tip = routine ? `${s} ~ ${e || '계속'}` : (s === e ? e : `${s} ~ ${e}`);
+    return `<div class="g-row"><div class="g-name" style="width:${name}px" data-open="${t.id}"><span>${routine ? '🔁 ' : ''}${esc(t.title)}</span><button class="g-x" data-unpin="${t.id}" title="간트에서 빼기">✕</button></div>` +
+      `<div class="g-track" style="width:${W}px"><div class="${cls}" data-gid="${t.id}" style="left:${si * col + 2}px;width:${bw}px" title="${esc(t.title)} (${tip})">${inner}</div>` +
+      (outside && si * col + bw + 8 < W - 120 ? `<span class="glabel" style="left:${si * col + bw + 8}px">${label}</span>` : '') + `</div></div>`;
   }).join('');
-  $('#gantt').innerHTML = `<div class="g-inner" style="width:${name + W}px">${head}${cols}${body || `<div class="g-empty" style="width:${name + W}px">이 기간에 날짜가 정해진 할 일이 없습니다</div>`}</div>`;
-  const noDate = all.filter(t => !t.due && !t.done).length;
-  $('#ganttNote').textContent = '막대를 끌면 날짜 이동 · 양 끝을 끌면 시작일/마감일 변경 · 막대를 누르면 편집' + (noDate ? ` · 날짜 없는 할 일 ${noDate}개는 표시되지 않습니다` : '');
+  const picked = live('task').filter(t => t.gantt).length;
+  const empty = picked
+    ? '이 기간에 표시할 할 일이 없습니다. ‹ › 로 기간을 옮겨 보세요.'
+    : '간트 차트에 표시할 할 일을 골라 주세요.<br><br><button type="button" class="primary" data-pick>☑ 할 일 선택</button>';
+  $('#gantt').innerHTML = `<div class="g-inner" style="width:${name + W}px">${head}${cols}${body || `<div class="g-empty" style="width:${name + W}px">${empty}</div>`}</div>`;
+  $('#ganttNote').textContent = '막대를 끌면 날짜 이동 · 양 끝을 끌면 시작일/마감일(루틴은 반복 시작/종료일) 변경 · 막대를 누르면 편집 · ✕ 는 간트에서만 빼기';
 }
 $('#ganttPrev').onclick = () => { ganttStart = addDays(ganttStart, -7); renderGantt(); };
 $('#ganttNext').onclick = () => { ganttStart = addDays(ganttStart, 7); renderGantt(); };
 $('#ganttToday').onclick = () => { ganttStart = addDays(ymd(new Date()), -3); renderGantt(); };
 $('#ganttSpan').onchange = $('#ganttDone').onchange = renderGantt;
-$('#ganttAdd').onclick = () => openTask(null, ymd(new Date()));
-$('#gantt').addEventListener('click', e => { const n = e.target.closest('[data-open]'); if (n) openTask(state.items[n.dataset.open]); });
-// 막대 드래그: 가운데 = 통째로 이동, 왼쪽 끝 = 시작일, 오른쪽 끝 = 마감일
+$('#ganttAdd').onclick = () => { openTask(null, ymd(new Date())); $('#taskForm').gantt.checked = true; };
+$('#gantt').addEventListener('click', e => {
+  const x = e.target.closest('[data-unpin]');
+  if (x) { e.stopPropagation(); const t = state.items[x.dataset.unpin]; upsert({ ...t, gantt: false }); toast(`'${t.title}' 을(를) 간트에서 뺐습니다 (할 일은 그대로)`); return; }
+  if (e.target.closest('[data-pick]')) return openPicker();
+  const n = e.target.closest('[data-open]'); if (n) openTask(state.items[n.dataset.open]);
+});
+
+// 간트에 표시할 할 일 고르기
+function openPicker() {
+  const list = live('task').filter(t => !t.done).sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'));
+  $('#pickList').innerHTML = list.length ? list.map(t => `<label><input type="checkbox" value="${t.id}" ${t.gantt ? 'checked' : ''}><span>${t.repeat?.freq ? '🔁 ' : ''}${esc(t.title)}</span><span class="meta">${t.due ? (t.start ? fmtDate(t.start) + ' ~ ' : '') + fmtDate(t.due) : '날짜 없음'}</span></label>`).join('')
+    : '<div class="empty">진행 중인 할 일이 없습니다</div>';
+  $('#pickDialog').returnValue = ''; $('#pickDialog').showModal();
+}
+$('#ganttPick').onclick = openPicker;
+$('#pickAll').onclick = () => { const b = [...$$('#pickList input')]; const all = b.every(x => x.checked); b.forEach(x => x.checked = !all); };
+$('#pickDialog').addEventListener('close', () => {
+  if ($('#pickDialog').returnValue !== 'save') return;
+  const today = ymd(new Date()); let changed = 0;
+  for (const box of $$('#pickList input')) {
+    const t = state.items[box.value]; if (!t || !!t.gantt === box.checked) continue;
+    state.items[t.id] = { ...t, gantt: box.checked, due: t.due || (box.checked ? today : ''), updatedAt: Date.now() }; changed++;
+  }
+  if (changed) persist();
+});
+
+// 막대 드래그: 가운데 = 통째로 이동, 왼쪽 끝 = 시작일, 오른쪽 끝 = 마감일 (루틴은 반복 시작일/종료일)
 $('#gantt').addEventListener('pointerdown', e => {
   const bar = e.target.closest('.gbar'); if (!bar || (e.pointerType === 'mouse' && e.button !== 0)) return;
   e.preventDefault();
   const t = state.items[bar.dataset.gid]; if (!t) return;
   const mode = e.target.classList.contains('h-l') ? 'l' : e.target.classList.contains('h-r') ? 'r' : 'm';
   const { col } = gDims(), x0 = e.clientX, left0 = parseFloat(bar.style.left), w0 = parseFloat(bar.style.width);
-  const s0 = t.start && t.start <= t.due ? t.start : t.due, e0 = t.due, len = daysBetween(s0, e0);
+  const routine = !!t.repeat?.freq;
+  const span0 = routine ? routineSpan(t) : null;
+  const s0 = routine ? span0.s : (t.start && t.start <= t.due ? t.start : t.due);
+  const e0 = routine ? (span0.e || addDays(ganttStart, +$('#ganttSpan').value - 1)) : t.due;
+  const len = daysBetween(s0, e0);
   try { bar.setPointerCapture(e.pointerId); } catch { }
   bar.classList.add('moving');
   let d = 0;
@@ -1133,14 +1194,33 @@ $('#gantt').addEventListener('pointerdown', e => {
     if (ev.type === 'pointercancel') { renderGantt(); return; }
     if (Math.abs(ev.clientX - x0) < 4) { openTask(t); return; }          // 그냥 누르기 = 편집
     if (!d) { renderGantt(); return; }
-    if (mode === 'm') setTaskDates(t, t.start ? addDays(t.start, d) : '', addDays(e0, d));
+    if (routine) moveRoutine(t, mode, d, s0, e0, len);
+    else if (mode === 'm') setTaskDates(t, t.start ? addDays(t.start, d) : '', addDays(e0, d));
     else if (mode === 'r') { const ne = addDays(e0, Math.max(d, -len)); setTaskDates(t, ne === s0 ? (t.start ? s0 : '') : s0, ne); }
     else setTaskDates(t, addDays(s0, Math.min(d, len)), e0);
     const n = state.items[t.id];
-    toast(`📊 ${n.title}: ${n.start ? fmtDate(n.start) + ' ~ ' : ''}${fmtDate(n.due)}`);
+    toast(routine ? `🔁 ${n.title}: ${repeatLabel(n.repeat)} · 다음 ${fmtDate(n.due)}`
+      : `📊 ${n.title}: ${n.start ? fmtDate(n.start) + ' ~ ' : ''}${fmtDate(n.due)}`);
   };
   bar.addEventListener('pointermove', move); bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
 });
+// 루틴 막대 조정: 이동 = 반복 전체를 d일 이동, 오른쪽 끝 = 반복 종료일, 왼쪽 끝 = 반복 시작일
+function moveRoutine(t, mode, d, s0, e0, len) {
+  const r = { ...t.repeat }; let start = s0, due = t.due;
+  if (mode === 'm') {
+    start = addDays(s0, d); due = addDays(t.due, d);
+    if (r.endType === 'until' && r.until) r.until = addDays(r.until, d);
+  } else if (mode === 'r') {
+    r.endType = 'until'; r.until = addDays(e0, Math.max(d, -len)); delete r.count;
+  } else {
+    start = addDays(s0, Math.min(d, len));
+  }
+  // 다음 차례(due)가 새 규칙에 맞는 날이 되도록 조정
+  if (due < start || !occursOn(r, start, due)) due = nextOccurrence(r, start, addDays(due < start ? start : due, -1)) || start;
+  const n = { ...t, repeat: r, repeatStart: start, due };
+  if (n.gcalId || (n.alarm && n.alarm.mode !== 'off')) n.calDirty = true;
+  upsert(n);
+}
 window.addEventListener('resize', () => currentView === 'gantt' && renderGantt());
 
 /* ---------- 메모 목록 ---------- */
@@ -1408,7 +1488,7 @@ window.addEventListener('online', () => G.valid() && syncAll());
     if (s?.items) { for (const [id, it] of Object.entries(state.items)) if (!s.items[id]) s.items[id] = it; state = s; render(); }
     dbReady = true;
   } catch (e) { console.error(e); toast('기기 저장소를 열지 못했습니다: ' + e.message); }
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => { });
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
   if (G.valid() && dbReady) syncAll();
   setInterval(() => { if (!syncing) idleStatus(); }, 60000);
 })();
