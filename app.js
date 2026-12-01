@@ -844,7 +844,7 @@ function moveTask(id, newDue) {
 let drag = null;
 function dropTarget(x, y) {
   const el = document.elementFromPoint(x, y);
-  return el?.closest('.day[data-date], .agenda-date[data-date]') || null;
+  return el?.closest('.day[data-date], .agenda-date[data-date], .task-day[data-date], .task-none[data-date], .task-item[data-day]') || null;
 }
 function beginDrag(st) {
   st.active = true;
@@ -865,10 +865,11 @@ function endDrag(apply) {
   if (!st.active) return;
   st.ghost.remove(); document.body.classList.remove('dragging'); st.target?.classList.remove('drop');
   suppressClickUntil = Date.now() + 400;
-  if (apply && st.target) moveTask(st.id, st.target.dataset.date);
+  if (apply && st.target) moveTask(st.id, st.target.dataset.date || st.target.dataset.day);
 }
-for (const box of [$('#calGrid'), $('#agendaList')]) {
+for (const box of [$('#calGrid'), $('#agendaList'), $('#taskList')]) {
   box.addEventListener('pointerdown', e => {
+    if (e.target.closest('input, button, select')) return;
     const el = e.target.closest('[data-tid]'); if (!el || drag) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const st = drag = { id: el.dataset.tid, x: e.clientX, y: e.clientY, pid: e.pointerId, mouse: e.pointerType === 'mouse', active: false };
@@ -986,7 +987,7 @@ function taskRow(t, day) {
   const today = ymd(new Date()), d = day || rowDay(t), done = isDoneOn(t, d);
   const due = day || t.due;
   return `
-    <li class="task-item ${done ? 'done' : ''}" data-id="${t.id}" ${day ? `data-day="${day}"` : ''}>
+    <li class="task-item ${done ? 'done' : ''}" data-id="${t.id}" ${day ? `data-day="${day}"` : ''} ${!t.repeat?.freq || !day || day === t.due ? `data-tid="${t.id}"` : ''}>
       <input type="checkbox" ${done ? 'checked' : ''} title="${t.repeat?.freq ? fmtDate(d) + ' 완료' : '완료'}">
       <div class="body">
         <div class="title">${t.priority ? `<span class="prio">${'!'.repeat(t.priority)}</span>` : ''}${esc(t.title)}${t.dday && ddayOf(t) ? `<span class="dd" title="D-Day: ${fmtDate(ddayOf(t))}">${ddayLabel(ddayOf(t))}</span>` : ''}</div>
@@ -999,7 +1000,7 @@ function taskRow(t, day) {
 // 기본 보기: 오늘부터 선택한 주(1~8주)만큼 날짜별 (위: 밀린 할 일 · 아래: 날짜 없는 할 일)
 function renderTaskWeek() {
   const today = ymd(new Date()), days = 7 * (+$('#taskWeeks').value || 1);
-  const head = (txt, cls = '') => `<li class="task-day ${cls}">${txt}</li>`;
+  const head = (txt, cls = '', date = '') => `<li class="task-day ${cls}" ${date ? `data-date="${date}"` : ''}>${txt}</li>`;
   let html = '';
   const overdue = live('task').filter(t => !t.repeat?.freq && !t.done && t.due && t.due < today).sort((a, b) => a.due.localeCompare(b.due));
   if (overdue.length) html += head(`⚠️ 밀린 할 일 ${overdue.length}개`, 'over') + overdue.map(t => taskRow(t)).join('');
@@ -1007,8 +1008,8 @@ function renderTaskWeek() {
     const day = addDays(today, i), d = parseYmd(day);
     if (i > 0 && d.getDay() === 1) html += '<li class="task-week"></li>';   // 주가 바뀌는 곳 구분선
     const list = tasksOn(day).sort((a, b) => (a.time || '99').localeCompare(b.time || '99') || (b.priority - a.priority));
-    html += head(`${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${i === 0 ? ' · 오늘' : i === 1 ? ' · 내일' : ''}`, i === 0 ? 'today' : '') +
-      (list.length ? list.map(t => taskRow(t, day)).join('') : '<li class="task-none">할 일 없음</li>');
+    html += head(`${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${i === 0 ? ' · 오늘' : i === 1 ? ' · 내일' : ''}`, i === 0 ? 'today' : '', day) +
+      (list.length ? list.map(t => taskRow(t, day)).join('') : `<li class="task-none" data-date="${day}">할 일 없음</li>`);
   }
   const noDate = live('task').filter(t => !t.due && !t.repeat?.freq && !t.done);
   if (noDate.length) html += head(`📌 날짜 없는 할 일 ${noDate.length}개`) + noDate.map(t => taskRow(t)).join('');
@@ -1025,6 +1026,7 @@ function renderTasks() {
   $('#taskList').innerHTML = list.length ? list.map(t => taskRow(t)).join('') : `<div class="empty">${taskFilter === 'done' ? '완료한 할 일이 없습니다' : '할 일이 없습니다 🎉'}</div>`;
 }
 $('#taskList').addEventListener('click', e => {
+  if (Date.now() < suppressClickUntil) return;
   const li = e.target.closest('.task-item'); if (!li) return;
   const t = state.items[li.dataset.id];
   if (e.target.type === 'checkbox') toggleTask(t, e.target.checked, li.dataset.day || rowDay(t));
@@ -1224,7 +1226,7 @@ function renderGantt() {
     ? '이 기간에 표시할 할 일이 없습니다. ‹ › 로 기간을 옮겨 보세요.'
     : '간트 차트에 표시할 할 일을 골라 주세요.<br><br><button type="button" class="primary" data-pick>☑ 할 일 선택</button>';
   $('#gantt').innerHTML = `<div class="g-inner" style="width:${name + W}px">${head}${cols}${body || `<div class="g-empty" style="width:${name + W}px">${empty}</div>`}</div>`;
-  $('#ganttNote').textContent = '막대를 끌면 날짜 이동 · 양 끝을 끌면 시작일/마감일(루틴은 반복 시작/종료일) 변경 · 막대를 누르면 편집 · ✕ 는 간트에서만 빼기';
+  $('#ganttNote').textContent = '막대나 이름을 누르면 편집 창이 열립니다 · 날짜 이동은 캘린더·할 일 탭에서 끌어서 · ✕ 는 간트에서만 빼기';
 }
 $('#ganttPrev').onclick = () => { ganttStart = addDays(ganttStart, -7); renderGantt(); };
 $('#ganttNext').onclick = () => { ganttStart = addDays(ganttStart, 7); renderGantt(); };
@@ -1236,7 +1238,7 @@ $('#gantt').addEventListener('click', e => {
   if (x) { e.stopPropagation(); const t = state.items[x.dataset.unpin]; upsert({ ...t, gantt: false }); toast(`'${t.title}' 을(를) 간트에서 뺐습니다 (할 일은 그대로)`); return; }
   if (e.target.matches('[data-done]')) { e.stopPropagation(); const t = state.items[e.target.dataset.done]; if (t) toggleTask(t, e.target.checked, rowDay(t)); return; }
   if (e.target.closest('[data-pick]')) return openPicker();
-  const n = e.target.closest('[data-open]'); if (n) openTask(state.items[n.dataset.open]);
+  const n = e.target.closest('[data-open], .gbar[data-gid]'); if (n) openTask(state.items[n.dataset.open || n.dataset.gid]);
 });
 
 // 간트에 표시할 할 일 고르기
@@ -1259,7 +1261,9 @@ $('#pickDialog').addEventListener('close', () => {
 });
 
 // 막대 드래그: 가운데 = 통째로 이동, 왼쪽 끝 = 시작일, 오른쪽 끝 = 마감일 (루틴은 반복 시작일/종료일)
+const GANTT_DRAG = false;   // 간트에서는 날짜 이동 안 함 (막대를 누르면 편집 창)
 $('#gantt').addEventListener('pointerdown', e => {
+  if (!GANTT_DRAG) return;
   const bar = e.target.closest('.gbar'); if (!bar || (e.pointerType === 'mouse' && e.button !== 0)) return;
   e.preventDefault();
   const t = state.items[bar.dataset.gid]; if (!t) return;

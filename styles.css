@@ -349,3 +349,12 @@ body.dragging, body.dragging * { cursor: grabbing !important; }
 .filters { flex-wrap: wrap; align-items: center; }
 .filters .weeks { width: auto; padding: 4px 8px; border-radius: 999px; font-size: 13px; }
 .task-week { list-style: none; border-top: 2px dashed var(--line); margin: 10px 0 0; }
+
+/* 할 일 페이지 드래그 */
+.task-item[data-tid] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.task-item[data-tid] .body { cursor: grab; }
+.task-item.drop, .task-day.drop, .task-none.drop { outline: 2px dashed var(--warn); outline-offset: 2px; background: rgba(245, 158, 11, .12); border-radius: 10px; }
+
+/* 간트: 보기 전용 (끌기 없음) */
+.gbar { cursor: pointer; touch-action: auto; }
+.gbar .h { display: none; }
