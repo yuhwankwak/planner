@@ -402,6 +402,66 @@ const COLS = {
   memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted']
 };
 const TYPE_OF = { tasks: 'task', memos: 'memo' };
+const TAB_OF = { task: 'tasks', memo: 'memos' };
+
+// 시트 칸 값을 비교용 문자열로 (쓸 때와 읽을 때 같은 모양이 되도록)
+const cellStr = v => v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+const cellsOf = (tab, get) => Object.fromEntries(COLS[tab].map(c => [c, cellStr(get(c))]));
+
+// AI나 사람이 시트에 직접 적은 값도 받아들이도록 느슨하게 읽기
+const toBool = v => v === true || /^(true|1|y|yes|o|v|✓|✔|예|완료)$/i.test(String(v ?? '').trim());
+const toYmd = v => {
+  if (v === '' || v === null || v === undefined) return '';
+  if (typeof v === 'number') return new Date(Math.round((Math.floor(v) - 25569) * 864e5)).toISOString().slice(0, 10); // 시트 날짜 일련번호
+  const s = String(v).trim(), m = s.match(/^(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})/);
+  return m ? `${m[1]}-${pad(+m[2])}-${pad(+m[3])}` : s;
+};
+const toHm = v => {
+  if (v === '' || v === null || v === undefined) return '';
+  if (typeof v === 'number') { const min = Math.round((v % 1) * 1440); return `${pad(Math.floor(min / 60) % 24)}:${pad(min % 60)}`; }
+  const s = String(v).trim(), m = s.match(/^(\d{1,2}):(\d{2})/);
+  return m ? `${pad(+m[1])}:${m[2]}` : s;
+};
+const toJson = (v, fallback) => { if (v === '' || v === null || v === undefined) return fallback; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return undefined; } };
+
+// 시트의 'AI 안내' 탭 내용 (Claude·ChatGPT·제미나이가 시트를 고칠 때 읽는 규칙)
+const GUIDE_TAB = 'AI 안내', GUIDE_VER = 1;
+const GUIDE_ROWS = [
+  ['내 플래너 DB — AI·사람이 직접 고칠 때 규칙', ''],
+  ['이 시트는 "내 플래너" 앱의 데이터입니다. 앱이 동기화할 때(앱을 열거나 5분마다) 바뀐 내용을 알아서 가져갑니다.', ''],
+  ['', ''],
+  ['공통', ''],
+  ['새로 추가', 'tasks 또는 memos 시트 맨 아래에 새 줄을 넣고 title(메모는 title 또는 text)만 채우면 됩니다. id·updatedAt은 비워 두세요. 앱이 채웁니다.'],
+  ['수정', '원하는 칸만 고치세요. updatedAt은 건드리지 않아도 됩니다.'],
+  ['삭제', '줄을 지우거나 deleted 칸에 TRUE.'],
+  ['날짜', 'YYYY-MM-DD (예: 2026-12-05)'],
+  ['시간', 'HH:MM 24시간 (예: 09:30, 15:00)'],
+  ['참/거짓', 'TRUE 또는 FALSE'],
+  ['건드리지 말 칸', 'id(기존 줄), updatedAt, gcalId, calDirty, inkFileId, inkUpdatedAt, height, 헤더(1행). 칸 순서와 이름을 바꾸지 마세요.'],
+  ['', ''],
+  ['tasks (할 일)', ''],
+  ['title', '할 일 제목 (필수)'],
+  ['due', '마감일(날짜). 비우면 날짜 없는 할 일'],
+  ['start', '시작일(날짜). 간트 막대 시작점. 비워도 됨'],
+  ['time', '시간(선택). 비우면 하루 종일'],
+  ['done', '완료 여부 TRUE/FALSE (반복 루틴은 아래 doneDates 사용)'],
+  ['priority', '중요도 0~3 (0 보통, 3 가장 중요)'],
+  ['note', '메모'],
+  ['dday', 'D-Day 표시 TRUE/FALSE'],
+  ['ddayDate', 'D-Day 기준 날짜(선택). 비우면 due 기준'],
+  ['gantt', '간트 차트에 표시 TRUE/FALSE'],
+  ['repeat', '반복 루틴(선택, JSON). 예: {"freq":"DAILY","interval":1} / {"freq":"WEEKLY","interval":1,"byday":["MO","WE"]} / {"freq":"WEEKDAYS"} / {"freq":"MONTHLY","interval":1,"bymonthday":[5]} / 끝: "endType":"until","until":"2027-03-31" 또는 "endType":"count","count":10'],
+  ['repeatStart', '반복 시작일(날짜)'],
+  ['doneDates', '반복 루틴의 완료한 날짜 목록(JSON). 예: ["2026-12-01","2026-12-02"]. 반복 루틴에 done=TRUE를 넣으면 due 날짜를 완료로 처리합니다.'],
+  ['alarm', '알림(JSON, 선택). 비워 두고 앱에서 설정하는 것을 권장. 예: {"mode":"custom","minutes":[10,60]} (시간 지정 할 일: 몇 분 전)'],
+  ['lastDone', '마지막 완료일(앱이 관리)'],
+  ['', ''],
+  ['memos (메모)', ''],
+  ['title / text', '메모 제목 / 본문 글. 손글씨는 앱에서만 편집됩니다.'],
+  ['date', '메모 날짜(날짜). 비우면 오늘'],
+  ['', ''],
+  ['일정', '일정(약속 등)은 이 시트가 아니라 Google 캘린더(기본 캘린더)에 직접 등록하면 앱에 보입니다.']
+];
 
 const Sheet = {
   async ensure() {
@@ -420,57 +480,120 @@ const Sheet = {
     }
     settings.sheetId = id; saveSettings(); return id;
   },
+  // 'AI 안내' 탭 만들기/갱신 (안내 내용이 바뀌었을 때만)
+  async ensureGuide(id) {
+    if (settings.guideVer === GUIDE_VER && settings.guideSheet === id) return;
+    const meta = await G.req(`${SHEETS}/${id}?fields=sheets.properties.title`);
+    if (!meta.sheets.some(s => s.properties.title === GUIDE_TAB)) {
+      await G.req(`${SHEETS}/${id}:batchUpdate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requests: [{ addSheet: { properties: { title: GUIDE_TAB, index: 0, gridProperties: { frozenRowCount: 1 } } } }] })
+      });
+    }
+    await G.req(`${SHEETS}/${id}/values/${encodeURIComponent(`'${GUIDE_TAB}'!A1:B`)}:clear`, { method: 'POST' });
+    await G.req(`${SHEETS}/${id}/values/${encodeURIComponent(`'${GUIDE_TAB}'!A1`)}?valueInputOption=RAW`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values: GUIDE_ROWS })
+    });
+    settings.guideVer = GUIDE_VER; settings.guideSheet = id; saveSettings();
+  },
   async read(id) {
     const r = await G.req(`${SHEETS}/${id}/values:batchGet?ranges=tasks!A1:Z&ranges=memos!A1:Z&valueRenderOption=UNFORMATTED_VALUE`);
     const out = [];
     r.valueRanges.forEach((vr, i) => {
       const tab = i === 0 ? 'tasks' : 'memos';
       const rows = vr.values || []; if (!rows.length) return;
-      const head = rows[0];
+      const head = rows[0].map(h => String(h ?? '').trim());
       for (const row of rows.slice(1)) {
-        const o = { type: TYPE_OF[tab] };
-        head.forEach((h, j) => { if (h) o[h] = row[j] ?? ''; });
-        if (!o.id) continue;
-        o.updatedAt = Number(o.updatedAt) || 0;
-        o.deleted = o.deleted === true || o.deleted === 'TRUE';
-        if (tab === 'tasks') {
-          o.done = o.done === true || o.done === 'TRUE'; o.priority = Number(o.priority) || 0;
-          try { o.repeat = o.repeat ? JSON.parse(o.repeat) : null; } catch { o.repeat = null; }
-          o.repeatStart = String(o.repeatStart || ''); o.lastDone = String(o.lastDone || '');
-          try { o.alarm = o.alarm ? JSON.parse(o.alarm) : null; } catch { o.alarm = null; }
-          o.time = String(o.time || ''); o.gcalId = String(o.gcalId || ''); o.calDirty = o.calDirty === true || o.calDirty === 'TRUE';
-          o.start = String(o.start || ''); o.dday = o.dday === true || o.dday === 'TRUE'; o.gantt = o.gantt === true || o.gantt === 'TRUE'; o.ddayDate = String(o.ddayDate || '');
-          try { o.doneDates = o.doneDates ? JSON.parse(o.doneDates) : []; } catch { o.doneDates = []; }
+        const raw = {};
+        head.forEach((h, j) => { if (h) raw[h] = row[j] ?? ''; });
+        const o = { ...raw, type: TYPE_OF[tab] };
+        o.id = String(o.id ?? '').trim();
+        if (!o.id) {   // id 없는 새 줄 = 시트에 직접 추가한 항목
+          if (!String(o.title ?? '').trim() && !(tab === 'memos' && String(o.text ?? '').trim())) continue;
+          o.id = uid(); o.updatedAt = Date.now(); o._added = true;
+        } else {
+          o._cells = cellsOf(tab, c => raw[c]);   // 지난번에 쓴 값과 비교해 바뀐 칸을 찾는 데 씀
+          o.updatedAt = Number(o.updatedAt) || 0;
         }
-        else { o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; }
-        for (const k of ['title', 'note', 'text', 'due', 'date', 'inkFileId']) if (k in o) o[k] = String(o[k]);
+        o.deleted = toBool(o.deleted);
+        o.title = String(o.title ?? '');
+        if (tab === 'tasks') {
+          o.done = toBool(o.done); o.priority = Math.max(0, Math.min(3, Math.round(Number(o.priority) || 0)));
+          o.repeat = toJson(o.repeat, null) ?? null; if (o.repeat && !o.repeat.freq) o.repeat = null;
+          o.alarm = toJson(o.alarm, null) ?? null;
+          let dd = toJson(o.doneDates, []);
+          if (!Array.isArray(dd)) dd = String(o.doneDates).split(/[,\s]+/).filter(Boolean);
+          o.doneDates = dd.map(toYmd);
+          for (const k of ['due', 'start', 'ddayDate', 'repeatStart', 'lastDone']) o[k] = toYmd(o[k]);
+          o.time = toHm(o.time); o.note = String(o.note ?? '');
+          o.gcalId = String(o.gcalId ?? ''); o.calDirty = toBool(o.calDirty);
+          o.dday = toBool(o.dday); o.gantt = toBool(o.gantt);
+          if (o._added && o.alarm?.mode && o.alarm.mode !== 'off') o.calDirty = true;
+        } else {
+          o.text = String(o.text ?? ''); o.date = toYmd(o.date) || ymd(new Date());
+          o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; o.inkFileId = String(o.inkFileId ?? '');
+        }
         out.push(o);
       }
     });
     return out;
   },
   async write(id) {
+    const base = {};
     const data = Object.entries(COLS).map(([tab, cols]) => {
-      const rows = Object.values(state.items).filter(i => i.type === TYPE_OF[tab])
-        .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
-        .map(i => cols.map(c => { const v = i[c]; return v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : v; }));
+      const items = Object.values(state.items).filter(i => i.type === TYPE_OF[tab]).sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+      const rows = items.map(i => { base[i.id] = cellsOf(tab, c => i[c]); return cols.map(c => { const v = i[c]; return v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : v; }); });
       return { range: `${tab}!A1`, values: [cols, ...rows] };
     });
     await G.req(`${SHEETS}/${id}/values:batchClear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ranges: ['tasks!A1:Z', 'memos!A1:Z'] }) });
     await G.req(`${SHEETS}/${id}/values:batchUpdate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ valueInputOption: 'RAW', data }) });
+    await DB.set('sheetBase', { sheetId: id, rows: base });   // 다음 동기화 때 "시트에서 직접 고친 칸"을 알아보는 기준
   },
   async sync() {
     const id = await this.ensure();
+    try { await this.ensureGuide(id); } catch (e) { console.warn('AI 안내 탭', e); }
     const remote = await this.read(id);
-    // 1) 행 병합: 항목별로 updatedAt 이 더 최신인 쪽이 이김
+    const saved = await DB.get('sheetBase').catch(() => null);
+    const base = saved?.sheetId === id ? saved.rows : {};
+    const withInk = (R, L) => R.type === 'memo' ? { ...R, strokes: L?.strokes || [], inkLocalAt: L?.inkLocalAt || 0, inkSyncedAt: L?.inkSyncedAt || 0 } : R;
+    const CAL_KEYS = ['title', 'due', 'time', 'alarm', 'done', 'deleted', 'note', 'repeat', 'repeatStart', 'doneDates'];
+    const seen = new Set(), tabsWithRows = new Set();
+    // 1) 행 병합
     for (const R of remote) {
-      const L = state.items[R.id];
-      if (!L) { state.items[R.id] = R.type === 'memo' ? { ...R, strokes: [], inkLocalAt: 0, inkSyncedAt: 0 } : R; continue; }
-      if (R.updatedAt > (L.updatedAt || 0)) {
-        state.items[R.id] = R.type === 'memo' ? { ...R, strokes: L.strokes || [], inkLocalAt: L.inkLocalAt || 0, inkSyncedAt: L.inkSyncedAt || 0 } : R;
-      } else if (R.type === 'memo' && !L.inkFileId && R.inkFileId) {
-        L.inkFileId = R.inkFileId;
+      const cells = R._cells; delete R._cells; delete R._added;
+      seen.add(R.id); tabsWithRows.add(R.type);
+      const L = state.items[R.id], B = base[R.id];
+      if (!L) { state.items[R.id] = withInk(R); continue; }
+      if (R.updatedAt > (L.updatedAt || 0)) {          // 다른 기기가 더 최근에 고침 → 통째로
+        state.items[R.id] = withInk(R, L); continue;
       }
+      if (B && cells) {                                // 시트에서 직접 고친 칸만 반영 (이 기기에서 고친 다른 칸은 유지)
+        const changed = COLS[TAB_OF[R.type]].filter(c => c !== 'id' && c !== 'updatedAt' && cells[c] !== B[c]);
+        if (changed.length) {
+          const N = { ...L };
+          for (const c of changed) N[c] = R[c];
+          N.updatedAt = Date.now();
+          if (N.type === 'task') {
+            if (N.repeat?.freq && N.done) {            // 반복 루틴에 done=TRUE → 그 회차 완료 기록으로
+              N.doneDates = [...new Set([...(N.doneDates || []), N.due || ymd(new Date())])].sort().slice(-500);
+              N.done = false; N.lastDone = N.doneDates[N.doneDates.length - 1];
+              N.due = nextOpenDay(N) || N.due;
+            }
+            if (changed.some(c => CAL_KEYS.includes(c)) && (N.gcalId || (N.alarm?.mode && N.alarm.mode !== 'off'))) N.calDirty = true;
+          }
+          state.items[R.id] = N; continue;
+        }
+      }
+      if (R.type === 'memo' && !L.inkFileId && R.inkFileId) L.inkFileId = R.inkFileId;
+    }
+    // 시트에서 줄을 지운 항목 → 삭제 (이 기기에서 그 뒤로 고친 적이 없을 때만)
+    for (const L of Object.values(state.items)) {
+      const tab = TAB_OF[L.type], B = base[L.id];
+      if (!tab || L.deleted || seen.has(L.id) || !B || !tabsWithRows.has(L.type)) continue;
+      const now = cellsOf(tab, c => L[c]);
+      if (COLS[tab].some(c => now[c] !== B[c])) continue;
+      L.deleted = true; L.updatedAt = Date.now();
+      if (L.type === 'task' && L.gcalId) L.calDirty = true;
     }
     migrateTasks();   // 다른 기기에서 온 예전 형식 루틴도 날짜별 완료 기록으로
     // 2) 손글씨 파일 내려받기/올리기
@@ -1620,5 +1743,10 @@ window.addEventListener('online', () => G.valid() && syncAll());
   } catch (e) { console.error(e); toast('기기 저장소를 열지 못했습니다: ' + e.message); }
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
   if (G.valid() && dbReady) syncAll();
-  setInterval(() => { if (!syncing) idleStatus(); }, 60000);
+  setInterval(() => {
+    if (syncing) return;
+    // 화면이 켜져 있으면 5분마다 동기화 (AI·다른 사람이 시트/캘린더를 고친 것도 가져오도록)
+    if (settings.autoSync && document.visibilityState === 'visible' && G.valid() && dbReady && Date.now() - settings.lastSync > 5 * 60000) syncAll();
+    else idleStatus();
+  }, 60000);
 })();
