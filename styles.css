@@ -209,6 +209,12 @@ dialog.all-day .time { display: none; }
 .scope { display: flex; gap: 16px; background: var(--accent-soft); border-radius: 10px; padding: 0 12px; margin: 8px 0; }
 .rep { font-size: 12px; color: var(--accent); margin-left: 6px; white-space: nowrap; }
 
+/* 연결 배너 */
+.banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: var(--accent-soft); border: 1px solid var(--accent); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 12px; }
+.banner-text { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 2px; }
+.banner #connectBtn { padding: 10px 18px; font-weight: 600; }
+#connectErr { flex-basis: 100%; margin: 0; color: var(--danger); word-break: break-all; }
+
 /* 시간 지정 / 날짜만 */
 .modes { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 6px 0 4px; }
 .modes button { border: 0; border-radius: 0; justify-content: center; padding: 9px; }

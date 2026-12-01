@@ -338,14 +338,19 @@ const G = {
         if (!google.accounts.oauth2.hasGrantedAllScopes(r, ...SCOPES.split(' '))) return rej(new Error('캘린더·드라이브 권한을 모두 허용해야 합니다.'));
         this.token = r.access_token; this.exp = Date.now() + r.expires_in * 1000;
         localStorage.setItem('gtoken', JSON.stringify({ token: this.token, exp: this.exp }));
+        localStorage.setItem('everConnected', '1');
         res();
       };
-      c.error_callback = e => rej(new Error(e.message || e.type || '로그인 취소'));
+      c.error_callback = e => rej(new Error({
+        popup_failed_to_open: '로그인 창이 차단되었습니다. 브라우저(Chrome/Safari)에서 주소를 직접 열어 다시 시도하세요.',
+        popup_closed: '로그인 창이 닫혔습니다. 다시 눌러 주세요.'
+      }[e.type] || e.message || e.type || '로그인 취소'));
       c.requestAccessToken({ prompt: '' });
     });
   },
   logout() {
     if (this.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(this.token, () => { });
+    localStorage.removeItem('everConnected');
     this.token = null; this.exp = 0; localStorage.removeItem('gtoken');
   },
   async req(url, opts = {}, as = 'json') {
@@ -621,9 +626,20 @@ function setStatus(kind, text) {
   $('#syncText').textContent = text;
 }
 function idleStatus() {
+  updateBanner();
   if (!settings.clientId) return setStatus('', '연결 안 됨');
   if (!G.valid()) return setStatus('err', '로그인 필요');
   setStatus('ok', settings.lastSync ? '동기화됨 ' + hm(new Date(settings.lastSync)) : '연결됨');
+}
+// 연결이 안 된 동안 화면 위에 큰 연결 배너 표시
+function updateBanner() {
+  const show = !!settings.clientId && !G.valid();
+  $('#connectBanner').hidden = !show;
+  if (!show) { $('#connectErr').hidden = true; return; }
+  const again = localStorage.getItem('everConnected') === '1';
+  $('#connectTitle').textContent = again ? 'Google 연결이 만료되었습니다' : 'Google 계정 연결';
+  $('#connectDesc').textContent = again ? '보안상 1시간마다 만료됩니다. 눌러서 다시 연결하세요.' : '한 번 연결하면 PC와 같은 일정·할 일·메모가 보입니다.';
+  $('#connectBtn').textContent = again ? '다시 연결' : '연결하기';
 }
 function scheduleSync(delay = 2500) {
   if (!settings.autoSync || !G.valid()) { idleStatus(); return; }
@@ -653,9 +669,22 @@ async function syncAll({ quiet = true } = {}) {
   }
 }
 async function loginAndSync() {
+  $('#connectErr').hidden = true;
   try { if (!G.valid()) await G.login(); await syncAll({ quiet: false }); }
-  catch (e) { toast(e.message, 4500); idleStatus(); }
+  catch (e) {
+    toast(e.message, 4500); idleStatus();
+    $('#connectErr').textContent = '⚠️ ' + e.message; $('#connectErr').hidden = false;
+  }
 }
+$('#connectBtn').onclick = loginAndSync;
+// 예전에 연결했던 기기는, 만료 후 화면을 처음 터치할 때 자동으로 다시 연결
+document.addEventListener('pointerdown', e => {
+  if (G.valid() || !settings.clientId || localStorage.getItem('everConnected') !== '1') return;
+  if (e.target.closest('#connectBtn, #syncBtn, #loginBtn, #syncNowBtn, #logoutBtn, dialog, .editor')) return;
+  if (Date.now() - (window._autoAuthAt || 0) < 60000) return;
+  window._autoAuthAt = Date.now();
+  loginAndSync();
+}, true);
 
 /* =========================================================
    화면
@@ -1204,4 +1233,5 @@ window.addEventListener('online', () => G.valid() && syncAll());
   } catch (e) { console.error(e); toast('기기 저장소를 열지 못했습니다: ' + e.message); }
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => { });
   if (G.valid() && dbReady) syncAll();
+  setInterval(() => { if (!syncing) idleStatus(); }, 60000);
 })();
