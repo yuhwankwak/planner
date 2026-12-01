@@ -472,6 +472,7 @@ const Sheet = {
         L.inkFileId = R.inkFileId;
       }
     }
+    migrateTasks();   // 다른 기기에서 온 예전 형식 루틴도 날짜별 완료 기록으로
     // 2) 손글씨 파일 내려받기/올리기
     const folder = settings.folderId;
     for (const m of Object.values(state.items)) {
@@ -1015,6 +1016,21 @@ function toggleTask(t, done, day) {
   }
   upsert({ ...t, done, lastDone: done ? ymd(new Date()) : t.lastDone || '', calDirty: t.calDirty || !!t.gcalId || (!done && t.alarm?.mode && t.alarm.mode !== 'off') });
 }
+// 예전 버전 데이터 옮기기: 루틴을 완료하면 날짜만 넘어가던 방식 → 날짜별 완료 기록(doneDates)
+// 예전에 완료한 회차(lastDone)를 체크된 상태로 살려서 다시 눌러 취소할 수 있게 함
+function migrateTasks() {
+  let changed = 0;
+  for (const t of Object.values(state.items)) {
+    if (t.type !== 'task' || t.deleted || !t.repeat?.freq || t.doneDates) continue;
+    const start = t.repeatStart || t.due;
+    t.doneDates = t.lastDone && t.lastDone >= start ? [t.lastDone] : [];
+    t.done = false;
+    t.due = nextOpenDay(t) || t.due;
+    t.updatedAt = Date.now(); changed++;
+  }
+  if (changed) DB.set('state', state).catch(() => { });
+  return changed;
+}
 // 루틴의 다음 할 회차: 오늘부터 아직 완료 안 한 첫 반복일
 function nextOpenDay(t) {
   const start = t.repeatStart || t.due, today = ymd(new Date()), done = new Set(t.doneDates || []);
@@ -1546,7 +1562,7 @@ window.addEventListener('online', () => G.valid() && syncAll());
   render(); renderSettingsInfo();   // 화면 먼저 그리고
   try {                              // 저장된 데이터 불러와서 다시 그림
     const s = await Promise.race([DB.get('state'), new Promise((_, rej) => setTimeout(() => rej(new Error('IndexedDB 응답 없음')), 5000))]);
-    if (s?.items) { for (const [id, it] of Object.entries(state.items)) if (!s.items[id]) s.items[id] = it; state = s; render(); }
+    if (s?.items) { for (const [id, it] of Object.entries(state.items)) if (!s.items[id]) s.items[id] = it; state = s; migrateTasks(); render(); }
     dbReady = true;
   } catch (e) { console.error(e); toast('기기 저장소를 열지 못했습니다: ' + e.message); }
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
