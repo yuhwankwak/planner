@@ -279,8 +279,11 @@ const DB = {
 // ---------- 상태 ----------
 // items: { [id]: { id, type:'event'|'task'|'memo', updatedAt, deleted?, ... } }
 let state = { items: {} };
+// OAuth 클라이언트 ID (공개용 값 — 비밀번호 아님). 모든 기기에서 따로 입력할 필요 없도록 기본값으로 넣어 둠
+const DEFAULT_CLIENT_ID = '852022044128-tqvst37dsfp0pctol9jnp6cj1c8nt2gs.apps.googleusercontent.com';
 const settings = Object.assign({ clientId: '', autoSync: true, folderId: '', sheetId: '', lastSync: 0 },
   JSON.parse(localStorage.getItem('settings') || '{}'));
+if (!settings.clientId) settings.clientId = DEFAULT_CLIENT_ID;
 const saveSettings = () => localStorage.setItem('settings', JSON.stringify(settings));
 
 const live = type => Object.values(state.items).filter(i => i.type === type && !i.deleted);
