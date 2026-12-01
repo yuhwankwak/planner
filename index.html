@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="styles.css?v=13">
+<link rel="stylesheet" href="styles.css?v=16">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -75,7 +75,12 @@
       <button class="primary">추가</button>
     </form>
     <div class="filters">
-      <button data-filter="all" class="chip active">전체</button>
+      <button data-filter="week" class="chip active">📅 기간</button>
+      <select id="taskWeeks" class="weeks" title="한 번에 볼 기간">
+        <option value="1" selected>1주</option><option value="2">2주</option><option value="3">3주</option>
+        <option value="4">4주</option><option value="6">6주</option><option value="8">8주</option>
+      </select>
+      <button data-filter="all" class="chip">전체</button>
       <button data-filter="active" class="chip">진행 중</button>
       <button data-filter="routine" class="chip">🔁 루틴</button>
       <button data-filter="done" class="chip">완료</button>
@@ -217,6 +222,7 @@
       <label class="tchip"><input type="checkbox" name="dday"><span>🎯 D-Day 표시</span></label>
       <label class="tchip"><input type="checkbox" name="gantt"><span>📊 간트 차트에 표시</span></label>
     </div>
+    <label class="field dday-field" id="ddayField" hidden>🎯 D-Day 날짜 <small>(마감일과 다르게 정할 수 있어요)</small><input type="date" name="ddayDate"></label>
     <div class="modes" data-for="task">
       <button type="button" data-mode="time">⏰ 시간 지정</button>
       <button type="button" data-mode="date">📅 날짜만</button>
@@ -257,6 +263,6 @@
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=16"></script>
 </body>
 </html>

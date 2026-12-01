@@ -398,7 +398,7 @@ const Drive = {
 
 /* ---------- 스프레드시트 DB (할 일 · 메모) ---------- */
 const COLS = {
-  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday', 'gantt', 'doneDates'],
+  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday', 'gantt', 'doneDates', 'ddayDate'],
   memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted']
 };
 const TYPE_OF = { tasks: 'task', memos: 'memo' };
@@ -439,7 +439,7 @@ const Sheet = {
           o.repeatStart = String(o.repeatStart || ''); o.lastDone = String(o.lastDone || '');
           try { o.alarm = o.alarm ? JSON.parse(o.alarm) : null; } catch { o.alarm = null; }
           o.time = String(o.time || ''); o.gcalId = String(o.gcalId || ''); o.calDirty = o.calDirty === true || o.calDirty === 'TRUE';
-          o.start = String(o.start || ''); o.dday = o.dday === true || o.dday === 'TRUE'; o.gantt = o.gantt === true || o.gantt === 'TRUE';
+          o.start = String(o.start || ''); o.dday = o.dday === true || o.dday === 'TRUE'; o.gantt = o.gantt === true || o.gantt === 'TRUE'; o.ddayDate = String(o.ddayDate || '');
           try { o.doneDates = o.doneDates ? JSON.parse(o.doneDates) : []; } catch { o.doneDates = []; }
         }
         else { o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; }
@@ -730,12 +730,13 @@ const isDoneOn = (t, day) => t.repeat?.freq ? (t.doneDates || []).includes(day) 
 // 목록·간트의 루틴 체크박스가 가리키는 날짜: 오늘이 반복일이면 오늘, 아니면 다음 차례
 const rowDay = t => { const today = ymd(new Date()); return t.repeat?.freq && occursOn(t.repeat, t.repeatStart || t.due, today) ? today : (t.due || today); };
 // D-Day 표시: D-3 / D-Day / D+2
+const ddayOf = t => t.ddayDate || t.due || '';
 function ddayLabel(due) { const n = daysBetween(ymd(new Date()), due); return n === 0 ? 'D-Day' : n > 0 ? `D-${n}` : `D+${-n}`; }
 function renderDdayStrip() {
-  const list = live('task').filter(t => t.dday && t.due && !t.done).sort((a, b) => a.due.localeCompare(b.due));
+  const list = live('task').filter(t => t.dday && ddayOf(t) && !t.done).sort((a, b) => ddayOf(a).localeCompare(ddayOf(b)));
   const el = $('#ddayStrip'); el.hidden = !list.length;
   const today = ymd(new Date());
-  el.innerHTML = list.map(t => `<button data-task="${t.id}" class="${t.due === today ? 'today' : ''}"><b>${ddayLabel(t.due)}</b>${esc(t.title)}</button>`).join('');
+  el.innerHTML = list.map(t => `<button data-task="${t.id}" class="${ddayOf(t) === today ? 'today' : ''}" title="D-Day: ${fmtDate(ddayOf(t))}"><b>${ddayLabel(ddayOf(t))}</b>${esc(t.title)}</button>`).join('');
 }
 $('#ddayStrip').addEventListener('click', e => { const b = e.target.closest('[data-task]'); if (b) openTask(state.items[b.dataset.task]); });
 
@@ -754,8 +755,9 @@ function renderCalendar() {
       eventsOn(k).map(e => `<span class="pill">${esc(e.title)}</span>`).join('') +
       tasksOn(k).map(t => {
         const real = t.due === k;   // 반복 할 일의 '미리 보기' 날짜는 드래그 불가
-        return `<span class="pill task ${isDoneOn(t, k) ? 'done' : ''}" ${real ? `data-tid="${t.id}"` : ''}>${t.dday && real ? '🎯' : ''}${esc(t.title)}</span>`;
-      }).join('') + `</div>`;
+        return `<span class="pill task ${isDoneOn(t, k) ? 'done' : ''}" ${real ? `data-tid="${t.id}"` : ''}>${t.dday && real && ddayOf(t) === k ? '🎯' : ''}${esc(t.title)}</span>`;
+      }).join('') +
+      live('task').filter(t => t.dday && t.ddayDate === k && t.ddayDate !== t.due).map(t => `<span class="pill dday">🎯 ${esc(t.title)}</span>`).join('') + `</div>`;
   }
   $('#calGrid').innerHTML = html;
   renderDdayStrip();
@@ -773,7 +775,7 @@ function renderAgenda() {
       ev.map(e => `<div class="agenda-item" data-event="${e.id}"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>`).join('') +
       tasks.map(t => {
         const real = t.due === day;
-        return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}><input type="checkbox" class="tcheck" data-day="${day}" ${isDoneOn(t, day) ? 'checked' : ''} title="완료"><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${isDoneOn(t, day) ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real ? `<span class="dd">${ddayLabel(t.due)}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
+        return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}><input type="checkbox" class="tcheck" data-day="${day}" ${isDoneOn(t, day) ? 'checked' : ''} title="완료"><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${isDoneOn(t, day) ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real && ddayOf(t) ? `<span class="dd">${ddayLabel(ddayOf(t))}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
       }).join('') +
       memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
     const d = parseYmd(day);
@@ -978,29 +980,54 @@ $('#eventDelete').onclick = () => {
 };
 
 /* ---------- 할 일 ---------- */
-let taskFilter = 'all';
+let taskFilter = 'week';
+// 할 일 한 줄 (day: 그 날짜 기준으로 완료 체크 — 루틴은 날짜별)
+function taskRow(t, day) {
+  const today = ymd(new Date()), d = day || rowDay(t), done = isDoneOn(t, d);
+  const due = day || t.due;
+  return `
+    <li class="task-item ${done ? 'done' : ''}" data-id="${t.id}" ${day ? `data-day="${day}"` : ''}>
+      <input type="checkbox" ${done ? 'checked' : ''} title="${t.repeat?.freq ? fmtDate(d) + ' 완료' : '완료'}">
+      <div class="body">
+        <div class="title">${t.priority ? `<span class="prio">${'!'.repeat(t.priority)}</span>` : ''}${esc(t.title)}${t.dday && ddayOf(t) ? `<span class="dd" title="D-Day: ${fmtDate(ddayOf(t))}">${ddayLabel(ddayOf(t))}</span>` : ''}</div>
+        ${!day && due ? `<span class="badge ${!done && due < today ? 'over' : ''}">${due === today ? '오늘' : fmtDate(due)}${!done && due < today ? ' · 지남' : ''}</span>` : ''}${t.time ? `<span class="badge"> ${esc(t.time)}</span>` : ''}${t.alarm?.mode && t.alarm.mode !== 'off' ? `<span class="rep">🔔 ${esc(alarmLabel(t.alarm, !t.time))}</span>` : ''}
+        ${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}
+        ${t.note ? `<div class="badge">${esc(t.note.slice(0, 80))}</div>` : ''}
+      </div>
+    </li>`;
+}
+// 기본 보기: 오늘부터 선택한 주(1~8주)만큼 날짜별 (위: 밀린 할 일 · 아래: 날짜 없는 할 일)
+function renderTaskWeek() {
+  const today = ymd(new Date()), days = 7 * (+$('#taskWeeks').value || 1);
+  const head = (txt, cls = '') => `<li class="task-day ${cls}">${txt}</li>`;
+  let html = '';
+  const overdue = live('task').filter(t => !t.repeat?.freq && !t.done && t.due && t.due < today).sort((a, b) => a.due.localeCompare(b.due));
+  if (overdue.length) html += head(`⚠️ 밀린 할 일 ${overdue.length}개`, 'over') + overdue.map(t => taskRow(t)).join('');
+  for (let i = 0; i < days; i++) {
+    const day = addDays(today, i), d = parseYmd(day);
+    if (i > 0 && d.getDay() === 1) html += '<li class="task-week"></li>';   // 주가 바뀌는 곳 구분선
+    const list = tasksOn(day).sort((a, b) => (a.time || '99').localeCompare(b.time || '99') || (b.priority - a.priority));
+    html += head(`${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${i === 0 ? ' · 오늘' : i === 1 ? ' · 내일' : ''}`, i === 0 ? 'today' : '') +
+      (list.length ? list.map(t => taskRow(t, day)).join('') : '<li class="task-none">할 일 없음</li>');
+  }
+  const noDate = live('task').filter(t => !t.due && !t.repeat?.freq && !t.done);
+  if (noDate.length) html += head(`📌 날짜 없는 할 일 ${noDate.length}개`) + noDate.map(t => taskRow(t)).join('');
+  $('#taskList').innerHTML = html;
+}
 function renderTasks() {
+  if (taskFilter === 'week') return renderTaskWeek();
   const today = ymd(new Date());
   let list = live('task');
   if (taskFilter === 'active') list = list.filter(t => !t.done || t.lastDone === today);   // 오늘 완료한 건 남겨 둠
   if (taskFilter === 'done') list = list.filter(t => t.done);
   if (taskFilter === 'routine') list = list.filter(t => t.repeat?.freq);
   list.sort((a, b) => (a.done - b.done) || ((a.due || '9999') .localeCompare(b.due || '9999')) || (b.priority - a.priority) || (b.updatedAt - a.updatedAt));
-  $('#taskList').innerHTML = list.length ? list.map(t => `
-    <li class="task-item ${isDoneOn(t, rowDay(t)) ? 'done' : ''}" data-id="${t.id}">
-      <input type="checkbox" ${isDoneOn(t, rowDay(t)) ? 'checked' : ''} title="${t.repeat?.freq ? fmtDate(rowDay(t)) + ' 완료' : '완료'}">
-      <div class="body">
-        <div class="title">${t.priority ? `<span class="prio">${'!'.repeat(t.priority)}</span>` : ''}${esc(t.title)}${t.dday && t.due ? `<span class="dd">${ddayLabel(t.due)}</span>` : ''}</div>
-        ${t.due ? `<span class="badge ${!t.done && t.due < today ? 'over' : ''}">${t.due === today ? '오늘' : fmtDate(t.due)}${t.time ? ' ' + esc(t.time) : ''}${!t.done && t.due < today ? ' · 지남' : ''}</span>${t.alarm?.mode && t.alarm.mode !== 'off' ? `<span class="rep">🔔 ${esc(alarmLabel(t.alarm, !t.time))}</span>` : ''}` : ''}
-        ${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>${t.lastDone ? `<span class="badge"> · 최근 완료 ${t.lastDone === today ? '오늘' : fmtDate(t.lastDone)}</span>` : ''}` : ''}
-        ${t.note ? `<div class="badge">${esc(t.note.slice(0, 80))}</div>` : ''}
-      </div>
-    </li>`).join('') : `<div class="empty">${taskFilter === 'done' ? '완료한 할 일이 없습니다' : '할 일이 없습니다 🎉'}</div>`;
+  $('#taskList').innerHTML = list.length ? list.map(t => taskRow(t)).join('') : `<div class="empty">${taskFilter === 'done' ? '완료한 할 일이 없습니다' : '할 일이 없습니다 🎉'}</div>`;
 }
 $('#taskList').addEventListener('click', e => {
   const li = e.target.closest('.task-item'); if (!li) return;
   const t = state.items[li.dataset.id];
-  if (e.target.type === 'checkbox') toggleTask(t, e.target.checked, rowDay(t));
+  if (e.target.type === 'checkbox') toggleTask(t, e.target.checked, li.dataset.day || rowDay(t));
   else openTask(t);
 });
 // 완료 체크: 체크 표시만 바뀌고 목록에서 사라지지 않음. 루틴은 그 날짜(day)만 완료로 기록
@@ -1046,11 +1073,31 @@ $('#quickTask').addEventListener('submit', e => {
   const title = $('#quickTaskInput').value.trim(); if (!title) return;
   const dday = $('#quickDday').checked, gantt = $('#quickGantt').checked;
   upsert({ id: uid(), type: 'task', title, due: $('#quickTaskDue').value || (dday || gantt ? ymd(new Date()) : ''), done: false, priority: 0, note: '', dday, gantt });
-  $('#quickTaskInput').value = ''; $('#quickTaskInput').focus();
+  $('#quickTaskInput').value = ''; $('#quickTaskDue').value = ymd(new Date()); $('#quickTaskInput').focus();
 });
+$('#quickTaskDue').value = ymd(new Date());   // 날짜 기본값 = 오늘
+// 볼 기간(주 단위) — 고른 값은 기억
+try { const w = localStorage.getItem('taskWeeks'); if (w) $('#taskWeeks').value = w; } catch { }
+$('#taskWeeks').onchange = e => {
+  try { localStorage.setItem('taskWeeks', e.target.value); } catch { }
+  taskFilter = 'week'; $$('.filters .chip').forEach(x => x.classList.toggle('active', x.dataset.filter === 'week'));
+  renderTasks();
+};
 $$('.filters .chip').forEach(c => c.onclick = () => { taskFilter = c.dataset.filter; $$('.filters .chip').forEach(x => x.classList.toggle('active', x === c)); renderTasks(); });
 
 let editingTask = null;
+// 🎯 D-Day 표시를 켜면 D-Day 날짜 칸이 나옴 (비워 두면 마감일 기준)
+function showDdayField() {
+  const f = $('#taskForm');
+  $('#ddayField').hidden = !f.dday.checked;
+  f.ddayDate.placeholder = f.due.value || '';
+}
+$('#taskForm').dday.addEventListener('change', () => {
+  const f = $('#taskForm');
+  if (f.dday.checked && !f.ddayDate.value) f.ddayDate.value = f.due.value || ymd(new Date());
+  showDdayField();
+  if (f.dday.checked) f.ddayDate.focus();
+});
 const taskRepeat = repeatBox($('#taskRepeat'), () => $('#taskForm').due.value);
 const taskAlarm = alarmBox($('#taskAlarm'));
 const taskMode = modeSwitch($('.modes[data-for=task]'), dateOnly => {
@@ -1064,7 +1111,7 @@ function openTask(t, due = '') {
   editingTask = t;
   const f = $('#taskForm');
   f.title.value = t?.title || ''; f.due.value = t ? t.due || '' : due; f.priority.value = String(t?.priority || 0); f.note.value = t?.note || '';
-  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday; f.gantt.checked = !!t?.gantt; f.done.checked = t ? isDoneOn(t, rowDay(t)) : false;
+  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday; f.ddayDate.value = t?.ddayDate || ''; showDdayField(); f.gantt.checked = !!t?.gantt; f.done.checked = t ? isDoneOn(t, rowDay(t)) : false;
   taskRepeat.set(t?.repeat);
   f.time.value = t?.time || '';
   taskMode.set(!t?.time); $('#taskDialog').classList.toggle('date-only', !t?.time);
@@ -1080,7 +1127,9 @@ $('#taskDialog').addEventListener('close', () => {
   Object.assign(t, { title: f.title.value.trim() || '(제목 없음)', due: f.due.value, priority: Number(f.priority.value), note: f.note.value });
   t.time = taskMode.dateOnly ? '' : f.time.value;
   t.dday = f.dday.checked; t.gantt = f.gantt.checked;
-  if ((t.dday || t.gantt || f.start.value) && !t.due) t.due = f.start.value || ymd(new Date());
+  t.ddayDate = t.dday ? (f.ddayDate.value || '') : '';
+  if (t.dday && !t.ddayDate && !t.due) t.ddayDate = ymd(new Date());
+  if ((t.gantt || f.start.value) && !t.due) t.due = f.start.value || ymd(new Date());
   t.start = f.start.value && f.start.value <= t.due ? f.start.value : '';
   t.alarm = taskAlarm.get();
   if (t.alarm.mode !== 'off' && !t.due) t.due = ymd(new Date());
@@ -1151,7 +1200,7 @@ function renderGantt() {
     const si = Math.max(0, daysBetween(ganttStart, s)), ei = Math.min(span - 1, daysBetween(ganttStart, eVis));
     const bw = (ei - si + 1) * col - 4;
     const cls = ['gbar', routine ? 'routine' : (t.priority ? 'p' + t.priority : ''), t.done ? 'done' : '', s === e ? 'single' : '', s < ganttStart ? 'cut-l' : '', (e === null || e > end) ? 'cut-r' : ''].join(' ');
-    const label = `${t.dday ? ddayLabel(t.due) + ' · ' : ''}${routine ? '🔁 ' + esc(repeatLabel(t.repeat)) + ' · ' : ''}${esc(t.title)}`;
+    const label = `${t.dday && ddayOf(t) ? ddayLabel(ddayOf(t)) + ' · ' : ''}${routine ? '🔁 ' + esc(repeatLabel(t.repeat)) + ' · ' : ''}${esc(t.title)}`;
     let inner;
     if (routine) {
       // 반복되는 날마다 점: 지난 회차 / 이번 차례(주황) / 앞으로
