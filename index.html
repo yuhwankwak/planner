@@ -24,6 +24,7 @@
 <nav class="nav">
   <button data-view="calendar" class="active"><i>📅</i><span>캘린더</span></button>
   <button data-view="tasks"><i>✅</i><span>할 일</span></button>
+  <button data-view="gantt"><i>📊</i><span>간트</span></button>
   <button data-view="memos"><i>✏️</i><span>메모</span></button>
   <button data-view="settings"><i>⚙️</i><span>설정</span></button>
 </nav>
@@ -39,6 +40,7 @@
   </div>
   <!-- 캘린더 -->
   <section id="view-calendar" class="view active">
+    <div id="ddayStrip" class="dday-strip" hidden></div>
     <div class="cal-wrap">
       <div class="cal card">
         <div class="cal-head">
@@ -77,6 +79,23 @@
       <button data-filter="all" class="chip">전체</button>
     </div>
     <ul id="taskList" class="list"></ul>
+  </section>
+
+  <!-- 간트 차트 -->
+  <section id="view-gantt" class="view">
+    <div class="gantt-tools">
+      <button id="ganttPrev" class="icon" title="이전">‹</button>
+      <button id="ganttToday" class="ghost">오늘</button>
+      <button id="ganttNext" class="icon" title="다음">›</button>
+      <select id="ganttSpan" title="보기 기간">
+        <option value="14">2주</option><option value="28" selected>4주</option><option value="56">8주</option><option value="91">3개월</option>
+      </select>
+      <label class="check small"><input type="checkbox" id="ganttDone"> 완료 포함</label>
+      <span class="spacer"></span>
+      <button id="ganttAdd" class="primary">+ 할 일</button>
+    </div>
+    <div class="gantt card"><div id="gantt" class="gantt-scroll"></div></div>
+    <p class="muted small" id="ganttNote"></p>
   </section>
 
   <!-- 메모 -->
@@ -194,12 +213,14 @@
       <button type="button" data-mode="date">📅 날짜만</button>
     </div>
     <div class="grid2">
-      <label class="field">날짜<input type="date" name="due"></label>
+      <label class="field">시작일 <small>(선택 · 간트용)</small><input type="date" name="start"></label>
+      <label class="field">마감일<input type="date" name="due"></label>
       <label class="field task-time">시간<input type="time" name="time"></label>
       <label class="field">중요도
         <select name="priority"><option value="0">보통</option><option value="1">중요</option><option value="2">매우 중요</option></select>
       </label>
     </div>
+    <label class="check dday-check"><input type="checkbox" name="dday"> 🎯 D-Day로 표시 <small class="muted">(달력 위에 D-3처럼 남은 날 표시)</small></label>
     <div class="alarm-box" id="taskAlarm"></div>
     <div class="repeat-box" id="taskRepeat"></div>
     <textarea name="note" placeholder="메모" rows="3"></textarea>

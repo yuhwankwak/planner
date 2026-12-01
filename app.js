@@ -398,7 +398,7 @@ const Drive = {
 
 /* ---------- 스프레드시트 DB (할 일 · 메모) ---------- */
 const COLS = {
-  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty'],
+  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday'],
   memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted']
 };
 const TYPE_OF = { tasks: 'task', memos: 'memo' };
@@ -439,6 +439,7 @@ const Sheet = {
           o.repeatStart = String(o.repeatStart || ''); o.lastDone = String(o.lastDone || '');
           try { o.alarm = o.alarm ? JSON.parse(o.alarm) : null; } catch { o.alarm = null; }
           o.time = String(o.time || ''); o.gcalId = String(o.gcalId || ''); o.calDirty = o.calDirty === true || o.calDirty === 'TRUE';
+          o.start = String(o.start || ''); o.dday = o.dday === true || o.dday === 'TRUE';
         }
         else { o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; }
         for (const k of ['title', 'note', 'text', 'due', 'date', 'inkFileId']) if (k in o) o[k] = String(o[k]);
@@ -690,7 +691,7 @@ document.addEventListener('pointerdown', e => {
    화면
    ========================================================= */
 let currentView = 'calendar';
-const TITLES = { calendar: '캘린더', tasks: '할 일', memos: '메모', settings: '설정' };
+const TITLES = { calendar: '캘린더', tasks: '할 일', gantt: '간트 차트', memos: '메모', settings: '설정' };
 function showView(v) {
   currentView = v;
   $$('.nav button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
@@ -702,6 +703,7 @@ function render() {
   if (currentView === 'calendar') renderCalendar();
   else if (currentView === 'tasks') renderTasks();
   else if (currentView === 'memos') renderMemos();
+  else if (currentView === 'gantt') renderGantt();
   else renderSettingsInfo();
 }
 
@@ -719,6 +721,16 @@ function eventsOn(day) {
 function tasksOn(day) {
   return live('task').filter(t => t.due === day || (t.repeat?.freq && !t.done && t.due && day > t.due && occursOn(t.repeat, t.repeatStart || t.due, day)));
 }
+// D-Day 표시: D-3 / D-Day / D+2
+function ddayLabel(due) { const n = daysBetween(ymd(new Date()), due); return n === 0 ? 'D-Day' : n > 0 ? `D-${n}` : `D+${-n}`; }
+function renderDdayStrip() {
+  const list = live('task').filter(t => t.dday && t.due && !t.done).sort((a, b) => a.due.localeCompare(b.due));
+  const el = $('#ddayStrip'); el.hidden = !list.length;
+  const today = ymd(new Date());
+  el.innerHTML = list.map(t => `<button data-task="${t.id}" class="${t.due === today ? 'today' : ''}"><b>${ddayLabel(t.due)}</b>${esc(t.title)}</button>`).join('');
+}
+$('#ddayStrip').addEventListener('click', e => { const b = e.target.closest('[data-task]'); if (b) openTask(state.items[b.dataset.task]); });
+
 function renderCalendar() {
   const y = calCursor.getFullYear(), m = calCursor.getMonth();
   $('#monthLabel').textContent = `${y}년 ${m + 1}월`;
@@ -728,30 +740,41 @@ function renderCalendar() {
   for (let i = 0; i < 42; i++) {
     const d = new Date(start); d.setDate(start.getDate() + i);
     const k = ymd(d);
-    const items = [
-      ...eventsOn(k).map(e => ({ kind: 'event', title: e.title })),
-      ...tasksOn(k).map(t => ({ kind: 'task', title: t.title, done: t.done && t.due === k }))
-    ];
     const cls = ['day', d.getMonth() !== m && 'other', d.getDay() === 0 && 'sun', d.getDay() === 6 && 'sat', k === today && 'today', k === selectedDate && 'sel'].filter(Boolean).join(' ');
+    // 칸에 다 안 들어가는 항목·긴 제목은 CSS 에서 자동으로 잘림
     html += `<div class="${cls}" data-date="${k}"><span class="num">${d.getDate()}</span>` +
-      items.slice(0, 3).map(it => `<span class="pill ${it.kind === 'task' ? 'task' : ''} ${it.done ? 'done' : ''}">${esc(it.title)}</span>`).join('') +
-      (items.length > 3 ? `<span class="pill more">+${items.length - 3}</span>` : '') + `</div>`;
+      eventsOn(k).map(e => `<span class="pill">${esc(e.title)}</span>`).join('') +
+      tasksOn(k).map(t => {
+        const real = t.due === k;   // 반복 할 일의 '미리 보기' 날짜는 드래그 불가
+        return `<span class="pill task ${t.done && real ? 'done' : ''}" ${real ? `data-tid="${t.id}"` : ''}>${t.dday && real ? '🎯' : ''}${esc(t.title)}</span>`;
+      }).join('') + `</div>`;
   }
   $('#calGrid').innerHTML = html;
+  renderDdayStrip();
   renderAgenda();
 }
+// 선택한 날부터 일주일치 목록
 function renderAgenda() {
-  $('#agendaTitle').textContent = fmtDate(selectedDate);
-  const ev = eventsOn(selectedDate);
-  const tasks = tasksOn(selectedDate);
-  const memos = live('memo').filter(mm => mm.date === selectedDate);
-  if (!ev.length && !tasks.length && !memos.length) { $('#agendaList').innerHTML = '<div class="empty">일정이 없습니다</div>'; return; }
-  $('#agendaList').innerHTML =
-    ev.map(e => `<div class="agenda-item" data-event="${e.id}"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>`).join('') +
-    tasks.map(t => `<div class="agenda-item" data-task="${t.id}"><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${t.done ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`).join('') +
-    memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
+  const days = [...Array(7)].map((_, i) => addDays(selectedDate, i));
+  const sd = parseYmd(days[6]);
+  $('#agendaTitle').textContent = `${fmtDate(selectedDate)} ~ ${sd.getMonth() + 1}/${sd.getDate()}`;
+  const today = ymd(new Date());
+  $('#agendaList').innerHTML = days.map(day => {
+    const ev = eventsOn(day), tasks = tasksOn(day), memos = live('memo').filter(mm => mm.date === day);
+    const body =
+      ev.map(e => `<div class="agenda-item" data-event="${e.id}"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>`).join('') +
+      tasks.map(t => {
+        const real = t.due === day;
+        return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${t.done && real ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real ? `<span class="dd">${ddayLabel(t.due)}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
+      }).join('') +
+      memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
+    const d = parseYmd(day);
+    return `<div class="agenda-day"><div class="agenda-date ${day === today ? 'is-today' : ''}" data-date="${day}">${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${day === today ? ' · 오늘' : ''}</div>${body || '<div class="agenda-none">일정 없음</div>'}</div>`;
+  }).join('');
 }
+let suppressClickUntil = 0;
 $('#calGrid').addEventListener('click', e => {
+  if (Date.now() < suppressClickUntil) return;
   const d = e.target.closest('.day'); if (!d) return;
   selectedDate = d.dataset.date;
   const dd = parseYmd(selectedDate);
@@ -760,6 +783,9 @@ $('#calGrid').addEventListener('click', e => {
 });
 $('#calGrid').addEventListener('dblclick', e => { const d = e.target.closest('.day'); if (d) openEvent(null, d.dataset.date); });
 $('#agendaList').addEventListener('click', e => {
+  if (Date.now() < suppressClickUntil) return;
+  const dh = e.target.closest('.agenda-date');
+  if (dh) { selectedDate = dh.dataset.date; const dd = parseYmd(selectedDate); calCursor = new Date(dd.getFullYear(), dd.getMonth(), 1); renderCalendar(); return; }
   const it = e.target.closest('.agenda-item'); if (!it) return;
   if (it.dataset.event) openEvent(state.items[it.dataset.event]);
   else if (it.dataset.task) openTask(state.items[it.dataset.task]);
@@ -782,10 +808,78 @@ $('#addTaskHereBtn').onclick = () => openTask(null, selectedDate);
   const g = $('#calGrid');
   g.addEventListener('touchstart', e => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
   g.addEventListener('touchend', e => {
+    if (drag || Date.now() < suppressClickUntil) return;   // 드래그 중엔 달 넘기지 않음
     const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
     if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) moveMonth(dx < 0 ? 1 : -1);
   });
 })();
+
+/* ---------- 할 일 날짜 바꾸기 (드래그) ---------- */
+// 마감일을 옮기면 시작일도 같은 만큼 함께 이동
+function setTaskDates(t, start, due) {
+  const n = { ...t, due, start: start && start <= due ? start : (start ? due : '') };
+  if (n.repeat?.freq && due !== t.due) n.repeatStart = due;          // 루틴은 옮긴 날부터 다시 반복
+  if (n.gcalId || (n.alarm && n.alarm.mode !== 'off')) n.calDirty = true;
+  upsert(n);
+}
+function moveTask(id, newDue) {
+  const t = state.items[id]; if (!t || !newDue || t.due === newDue) return;
+  const delta = t.due ? daysBetween(t.due, newDue) : 0;
+  setTaskDates(t, t.start ? addDays(t.start, delta) : '', newDue);
+  toast(`📅 '${t.title}' → ${fmtDate(newDue)}`);
+}
+
+// 달력·일주일 목록에서 할 일을 끌어 다른 날짜에 놓기 (마우스: 바로 끌기 / 터치: 꾹 누른 뒤 끌기)
+let drag = null;
+function dropTarget(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el?.closest('.day[data-date], .agenda-date[data-date]') || null;
+}
+function beginDrag(st) {
+  st.active = true;
+  st.ghost = document.createElement('div'); st.ghost.className = 'drag-ghost';
+  st.ghost.textContent = '📅 ' + (state.items[st.id]?.title || '');
+  document.body.appendChild(st.ghost); document.body.classList.add('dragging');
+  navigator.vibrate?.(25);
+  moveGhost(st.x, st.y);
+}
+function moveGhost(x, y) {
+  drag.ghost.style.left = x + 'px'; drag.ghost.style.top = y + 'px';
+  const t = dropTarget(x, y);
+  if (t !== drag.target) { drag.target?.classList.remove('drop'); t?.classList.add('drop'); drag.target = t; }
+}
+function endDrag(apply) {
+  const st = drag; drag = null; if (!st) return;
+  clearTimeout(st.timer);
+  if (!st.active) return;
+  st.ghost.remove(); document.body.classList.remove('dragging'); st.target?.classList.remove('drop');
+  suppressClickUntil = Date.now() + 400;
+  if (apply && st.target) moveTask(st.id, st.target.dataset.date);
+}
+for (const box of [$('#calGrid'), $('#agendaList')]) {
+  box.addEventListener('pointerdown', e => {
+    const el = e.target.closest('[data-tid]'); if (!el || drag) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const st = drag = { id: el.dataset.tid, x: e.clientX, y: e.clientY, pid: e.pointerId, mouse: e.pointerType === 'mouse', active: false };
+    if (!st.mouse) st.timer = setTimeout(() => { if (drag === st) beginDrag(st); }, 380);
+  });
+  box.addEventListener('contextmenu', e => { if (e.target.closest('[data-tid]')) e.preventDefault(); });
+}
+document.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.pid) return;
+  if (!drag.active) {
+    const dist = Math.hypot(e.clientX - drag.x, e.clientY - drag.y);
+    if (drag.mouse && dist > 6) beginDrag(drag);
+    else if (!drag.mouse && dist > 10) { endDrag(false); return; }   // 꾹 누르기 전에 움직이면 그냥 스크롤
+    if (!drag?.active) return;
+  }
+  e.preventDefault();
+  moveGhost(e.clientX, e.clientY);
+});
+document.addEventListener('pointerup', e => { if (drag && e.pointerId === drag.pid) endDrag(true); });
+document.addEventListener('pointercancel', e => { if (drag && e.pointerId === drag.pid) endDrag(false); });
+document.addEventListener('touchmove', e => { if (drag?.active) e.preventDefault(); }, { passive: false });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && drag) endDrag(false); });
 
 /* ---------- 일정 다이얼로그 ---------- */
 let editingEvent = null, seriesLoad = 0;
@@ -887,7 +981,7 @@ function renderTasks() {
     <li class="task-item ${t.done ? 'done' : ''}" data-id="${t.id}">
       <input type="checkbox" ${t.done ? 'checked' : ''}>
       <div class="body">
-        <div class="title">${t.priority ? `<span class="prio">${'!'.repeat(t.priority)}</span>` : ''}${esc(t.title)}</div>
+        <div class="title">${t.priority ? `<span class="prio">${'!'.repeat(t.priority)}</span>` : ''}${esc(t.title)}${t.dday && t.due ? `<span class="dd">${ddayLabel(t.due)}</span>` : ''}</div>
         ${t.due ? `<span class="badge ${!t.done && t.due < today ? 'over' : ''}">${t.due === today ? '오늘' : fmtDate(t.due)}${t.time ? ' ' + esc(t.time) : ''}${!t.done && t.due < today ? ' · 지남' : ''}</span>${t.alarm?.mode && t.alarm.mode !== 'off' ? `<span class="rep">🔔 ${esc(alarmLabel(t.alarm, !t.time))}</span>` : ''}` : ''}
         ${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>${t.lastDone ? `<span class="badge"> · 최근 완료 ${t.lastDone === today ? '오늘' : fmtDate(t.lastDone)}</span>` : ''}` : ''}
         ${t.note ? `<div class="badge">${esc(t.note.slice(0, 80))}</div>` : ''}
@@ -934,6 +1028,7 @@ function openTask(t, due = '') {
   editingTask = t;
   const f = $('#taskForm');
   f.title.value = t?.title || ''; f.due.value = t ? t.due || '' : due; f.priority.value = String(t?.priority || 0); f.note.value = t?.note || '';
+  f.start.value = t?.start || ''; f.dday.checked = !!t?.dday;
   taskRepeat.set(t?.repeat);
   f.time.value = t?.time || '';
   taskMode.set(!t?.time); $('#taskDialog').classList.toggle('date-only', !t?.time);
@@ -948,6 +1043,9 @@ $('#taskDialog').addEventListener('close', () => {
   const t = editingTask ? { ...editingTask } : { id: uid(), type: 'task', done: false };
   Object.assign(t, { title: f.title.value.trim() || '(제목 없음)', due: f.due.value, priority: Number(f.priority.value), note: f.note.value });
   t.time = taskMode.dateOnly ? '' : f.time.value;
+  t.dday = f.dday.checked;
+  if ((t.dday || f.start.value) && !t.due) t.due = f.start.value || ymd(new Date());
+  t.start = f.start.value && f.start.value <= t.due ? f.start.value : '';
   t.alarm = taskAlarm.get();
   if (t.alarm.mode !== 'off' && !t.due) t.due = ymd(new Date());
   if (t.alarm.mode !== 'off' || t.gcalId) t.calDirty = true;
@@ -965,6 +1063,85 @@ $('#taskDialog').addEventListener('close', () => {
   if (r) toast(`🔁 ${repeatLabel(r)} 루틴 · 다음: ${fmtDate(t.due)}`);
 });
 $('#taskDelete').onclick = () => { if (editingTask && confirm('이 할 일을 삭제할까요?')) { removeItem(editingTask.id); $('#taskDialog').close('deleted'); } };
+
+/* ---------- 간트 차트 ---------- */
+let ganttStart = addDays(ymd(new Date()), -3);
+const gDims = () => window.innerWidth < 600 ? { col: 28, name: 110 } : { col: 36, name: 210 };
+function renderGantt() {
+  const span = +$('#ganttSpan').value, { col, name } = gDims();
+  const days = [...Array(span)].map((_, i) => addDays(ganttStart, i)), end = days[span - 1];
+  const today = ymd(new Date());
+  const all = live('task');
+  const rows = all.filter(t => t.due && ($('#ganttDone').checked || !t.done))
+    .map(t => ({ t, s: t.start && t.start <= t.due ? t.start : t.due, e: t.due }))
+    .filter(r => r.e >= ganttStart && r.s <= end)
+    .sort((a, b) => a.s.localeCompare(b.s) || a.e.localeCompare(b.e));
+  const W = span * col;
+  // 머리줄: 월 + 날짜
+  let head = `<div class="g-row g-head"><div class="g-name" style="width:${name}px">할 일</div><div class="g-track" style="width:${W}px">`;
+  days.forEach((d, i) => { if (i === 0 || d.endsWith('-01')) head += `<span class="g-month" style="left:${i * col + 4}px">${+d.slice(5, 7)}월</span>`; });
+  head += `<div class="g-days" style="padding-top:16px">${days.map(d => {
+    const dw = parseYmd(d).getDay();
+    return `<div style="width:${col}px" class="${dw === 0 ? 'sun' : dw === 6 ? 'sat' : ''} ${d === today ? 'today' : ''}">${+d.slice(8)}<small>${DOW[dw]}</small></div>`;
+  }).join('')}</div></div></div>`;
+  // 주말 음영 + 오늘 선 (모든 줄에 걸침)
+  let cols = '';
+  days.forEach((d, i) => { const dw = parseYmd(d).getDay(); if (dw === 0 || dw === 6) cols += `<div class="g-col we" style="left:${name + i * col}px;width:${col}px"></div>`; });
+  const ti = daysBetween(ganttStart, today);
+  if (ti >= 0 && ti < span) cols += `<div class="g-col now" style="left:${name + ti * col + col / 2}px"></div>`;
+  // 막대
+  const body = rows.map(({ t, s, e }) => {
+    const si = Math.max(0, daysBetween(ganttStart, s)), ei = Math.min(span - 1, daysBetween(ganttStart, e));
+    const cls = ['gbar', t.priority ? 'p' + t.priority : '', t.done ? 'done' : '', s === e ? 'single' : '', s < ganttStart ? 'cut-l' : '', e > end ? 'cut-r' : ''].join(' ');
+    const label = `${t.dday ? ddayLabel(t.due) + ' · ' : ''}${t.repeat?.freq ? '🔁 ' : ''}${esc(t.title)}`;
+    const bw = (ei - si + 1) * col - 4, narrow = bw < 100;   // 짧은 막대는 제목을 막대 오른쪽에 표시
+    return `<div class="g-row"><div class="g-name" style="width:${name}px" data-open="${t.id}"><span>${esc(t.title)}</span></div>` +
+      `<div class="g-track" style="width:${W}px"><div class="${cls}" data-gid="${t.id}" style="left:${si * col + 2}px;width:${bw}px" title="${esc(t.title)} (${s === e ? e : s + ' ~ ' + e})">` +
+      `<span class="h h-l"></span>${narrow ? '' : label}<span class="h h-r"></span></div>` +
+      (narrow ? `<span class="glabel" style="left:${si * col + bw + 8}px">${label}</span>` : '') + `</div></div>`;
+  }).join('');
+  $('#gantt').innerHTML = `<div class="g-inner" style="width:${name + W}px">${head}${cols}${body || `<div class="g-empty" style="width:${name + W}px">이 기간에 날짜가 정해진 할 일이 없습니다</div>`}</div>`;
+  const noDate = all.filter(t => !t.due && !t.done).length;
+  $('#ganttNote').textContent = '막대를 끌면 날짜 이동 · 양 끝을 끌면 시작일/마감일 변경 · 막대를 누르면 편집' + (noDate ? ` · 날짜 없는 할 일 ${noDate}개는 표시되지 않습니다` : '');
+}
+$('#ganttPrev').onclick = () => { ganttStart = addDays(ganttStart, -7); renderGantt(); };
+$('#ganttNext').onclick = () => { ganttStart = addDays(ganttStart, 7); renderGantt(); };
+$('#ganttToday').onclick = () => { ganttStart = addDays(ymd(new Date()), -3); renderGantt(); };
+$('#ganttSpan').onchange = $('#ganttDone').onchange = renderGantt;
+$('#ganttAdd').onclick = () => openTask(null, ymd(new Date()));
+$('#gantt').addEventListener('click', e => { const n = e.target.closest('[data-open]'); if (n) openTask(state.items[n.dataset.open]); });
+// 막대 드래그: 가운데 = 통째로 이동, 왼쪽 끝 = 시작일, 오른쪽 끝 = 마감일
+$('#gantt').addEventListener('pointerdown', e => {
+  const bar = e.target.closest('.gbar'); if (!bar || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  e.preventDefault();
+  const t = state.items[bar.dataset.gid]; if (!t) return;
+  const mode = e.target.classList.contains('h-l') ? 'l' : e.target.classList.contains('h-r') ? 'r' : 'm';
+  const { col } = gDims(), x0 = e.clientX, left0 = parseFloat(bar.style.left), w0 = parseFloat(bar.style.width);
+  const s0 = t.start && t.start <= t.due ? t.start : t.due, e0 = t.due, len = daysBetween(s0, e0);
+  try { bar.setPointerCapture(e.pointerId); } catch { }
+  bar.classList.add('moving');
+  let d = 0;
+  const move = ev => {
+    d = Math.round((ev.clientX - x0) / col);
+    if (mode === 'm') bar.style.left = left0 + d * col + 'px';
+    else if (mode === 'r') bar.style.width = Math.max(col - 4, w0 + Math.max(d, -len) * col) + 'px';
+    else { const dd = Math.min(d, len); bar.style.left = left0 + dd * col + 'px'; bar.style.width = w0 - dd * col + 'px'; }
+  };
+  const up = ev => {
+    bar.removeEventListener('pointermove', move); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up);
+    bar.classList.remove('moving');
+    if (ev.type === 'pointercancel') { renderGantt(); return; }
+    if (Math.abs(ev.clientX - x0) < 4) { openTask(t); return; }          // 그냥 누르기 = 편집
+    if (!d) { renderGantt(); return; }
+    if (mode === 'm') setTaskDates(t, t.start ? addDays(t.start, d) : '', addDays(e0, d));
+    else if (mode === 'r') { const ne = addDays(e0, Math.max(d, -len)); setTaskDates(t, ne === s0 ? (t.start ? s0 : '') : s0, ne); }
+    else setTaskDates(t, addDays(s0, Math.min(d, len)), e0);
+    const n = state.items[t.id];
+    toast(`📊 ${n.title}: ${n.start ? fmtDate(n.start) + ' ~ ' : ''}${fmtDate(n.due)}`);
+  };
+  bar.addEventListener('pointermove', move); bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
+});
+window.addEventListener('resize', () => currentView === 'gantt' && renderGantt());
 
 /* ---------- 메모 목록 ---------- */
 function renderMemos() {
