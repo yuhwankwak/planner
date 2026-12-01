@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#4f46e5">
+<title>내 플래너</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="styles.css">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+<header class="topbar">
+  <h1 id="viewTitle">캘린더</h1>
+  <button id="syncBtn" class="sync" title="Google 동기화">
+    <span id="syncDot" class="dot"></span><span id="syncText">연결 안 됨</span>
+  </button>
+</header>
+
+<nav class="nav">
+  <button data-view="calendar" class="active"><i>📅</i><span>캘린더</span></button>
+  <button data-view="tasks"><i>✅</i><span>할 일</span></button>
+  <button data-view="memos"><i>✏️</i><span>메모</span></button>
+  <button data-view="settings"><i>⚙️</i><span>설정</span></button>
+</nav>
+
+<main>
+  <!-- 캘린더 -->
+  <section id="view-calendar" class="view active">
+    <div class="cal-wrap">
+      <div class="cal card">
+        <div class="cal-head">
+          <button id="prevMonth" class="icon">‹</button>
+          <h2 id="monthLabel"></h2>
+          <button id="nextMonth" class="icon">›</button>
+          <button id="todayBtn" class="ghost">오늘</button>
+        </div>
+        <div class="cal-dow"><span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span></div>
+        <div id="calGrid" class="cal-grid"></div>
+      </div>
+      <div class="agenda card">
+        <div class="agenda-head">
+          <h3 id="agendaTitle"></h3>
+          <div class="row">
+            <button id="addTaskHereBtn" class="ghost">+ 할 일</button>
+            <button id="addEventBtn" class="primary">+ 일정</button>
+          </div>
+        </div>
+        <div id="agendaList"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 할 일 -->
+  <section id="view-tasks" class="view">
+    <form id="quickTask" class="quick card">
+      <input id="quickTaskInput" placeholder="할 일을 입력하고 Enter" autocomplete="off">
+      <input type="date" id="quickTaskDue" title="마감일">
+      <button class="primary">추가</button>
+    </form>
+    <div class="filters">
+      <button data-filter="active" class="chip active">진행 중</button>
+      <button data-filter="routine" class="chip">🔁 루틴</button>
+      <button data-filter="done" class="chip">완료</button>
+      <button data-filter="all" class="chip">전체</button>
+    </div>
+    <ul id="taskList" class="list"></ul>
+  </section>
+
+  <!-- 메모 -->
+  <section id="view-memos" class="view">
+    <div class="memo-toolbar">
+      <input id="memoSearch" placeholder="메모 검색" autocomplete="off">
+      <button id="newMemoBtn" class="primary">+ 새 메모</button>
+    </div>
+    <div id="memoGrid" class="memo-grid"></div>
+  </section>
+
+  <!-- 설정 -->
+  <section id="view-settings" class="view">
+    <div class="card">
+      <h3>Google 연동</h3>
+      <p class="muted">일정은 <b>Google 캘린더</b>에, 할 일·메모는 Drive의 <b>스프레드시트(내 플래너 DB)</b>에, 손글씨는 Drive 폴더에 저장됩니다.</p>
+      <label class="field">OAuth 클라이언트 ID
+        <input id="clientIdInput" placeholder="xxxxxxxx.apps.googleusercontent.com" autocomplete="off">
+      </label>
+      <div class="row wrap">
+        <button id="saveClientId">ID 저장</button>
+        <button id="loginBtn" class="primary">Google 로그인</button>
+        <button id="logoutBtn">로그아웃</button>
+        <button id="syncNowBtn">지금 동기화</button>
+      </div>
+      <label class="check"><input type="checkbox" id="autoSyncChk"> 변경하면 자동으로 동기화</label>
+      <p id="driveInfo" class="muted"></p>
+    </div>
+    <div class="card">
+      <h3>백업</h3>
+      <div class="row wrap">
+        <button id="exportBtn">JSON으로 내보내기</button>
+        <label class="btn">JSON 가져오기<input type="file" id="importFile" accept=".json,application/json" hidden></label>
+      </div>
+    </div>
+    <div class="card">
+      <h3>앱 설치</h3>
+      <p class="muted">PC(Chrome/Edge): 주소창 오른쪽 설치 아이콘 · Android: 메뉴 → 홈 화면에 추가 · iPhone(Safari): 공유 → 홈 화면에 추가</p>
+      <button id="installBtn" class="primary" hidden>앱으로 설치</button>
+    </div>
+  </section>
+</main>
+
+<!-- 메모 편집기 (전체 화면) -->
+<div id="memoEditor" class="editor hidden">
+  <div class="editor-bar">
+    <button id="memoBack" class="ghost">‹ 저장</button>
+    <input id="memoTitle" placeholder="제목" autocomplete="off">
+    <button id="memoPng" class="ghost" title="PNG 이미지로 저장">🖼️</button>
+    <button id="memoDelete" class="ghost danger" title="삭제">🗑️</button>
+  </div>
+  <div class="tools">
+    <div class="seg">
+      <button data-tool="pen" class="active" title="펜">✒️</button>
+      <button data-tool="highlighter" title="형광펜">🖍️</button>
+      <button data-tool="eraser" title="지우개">🧽</button>
+    </div>
+    <div class="colors" id="colors"></div>
+    <input type="range" id="penWidth" min="1" max="12" value="3" title="굵기">
+    <button id="undoBtn" class="icon" title="실행 취소">↶</button>
+    <button id="redoBtn" class="icon" title="다시 실행">↷</button>
+    <button id="clearInk" class="ghost" title="손글씨 전체 지우기">전체 지우기</button>
+    <label class="check small" title="켜면 손가락은 스크롤, 펜(S펜·애플펜슬)으로만 필기"><input type="checkbox" id="penOnly"> 펜으로만 쓰기</label>
+  </div>
+  <div class="editor-body" id="editorBody">
+    <textarea id="memoText" placeholder="텍스트 메모 (선택)" rows="2"></textarea>
+    <div class="paper" id="paper">
+      <canvas id="inkBase"></canvas>
+      <canvas id="inkLive"></canvas>
+    </div>
+    <button id="addPage" class="ghost wide">+ 페이지 늘리기</button>
+  </div>
+</div>
+
+<!-- 일정 다이얼로그 -->
+<dialog id="eventDialog">
+  <form method="dialog" id="eventForm">
+    <h3 id="eventDialogTitle">일정</h3>
+    <input name="title" placeholder="제목" required autocomplete="off">
+    <input type="checkbox" name="allDay" hidden>
+    <div class="modes" data-for="event">
+      <button type="button" data-mode="time">⏰ 시간 지정</button>
+      <button type="button" data-mode="date">📅 날짜만</button>
+    </div>
+    <div class="grid2">
+      <label class="field">시작일<input type="date" name="date" required></label>
+      <label class="field time">시작 시간<input type="time" name="time"></label>
+      <label class="field">종료일<input type="date" name="endDate"></label>
+      <label class="field time">종료 시간<input type="time" name="endTime"></label>
+    </div>
+    <div id="scopeBox" class="scope">
+      <label class="check"><input type="radio" name="scope" value="one" checked> 이 날짜만</label>
+      <label class="check"><input type="radio" name="scope" value="all"> 반복 일정 전체</label>
+    </div>
+    <div class="alarm-box" id="eventAlarm"></div>
+    <div class="repeat-box" id="eventRepeat"></div>
+    <textarea name="note" placeholder="메모" rows="3"></textarea>
+    <p class="muted small" id="eventSource"></p>
+    <div class="row end">
+      <button type="button" id="eventDelete" class="danger">삭제</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>취소</button>
+      <button value="save" class="primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 할 일 다이얼로그 -->
+<dialog id="taskDialog">
+  <form method="dialog" id="taskForm">
+    <h3>할 일</h3>
+    <input name="title" placeholder="할 일" required autocomplete="off">
+    <div class="modes" data-for="task">
+      <button type="button" data-mode="time">⏰ 시간 지정</button>
+      <button type="button" data-mode="date">📅 날짜만</button>
+    </div>
+    <div class="grid2">
+      <label class="field">날짜<input type="date" name="due"></label>
+      <label class="field task-time">시간<input type="time" name="time"></label>
+      <label class="field">중요도
+        <select name="priority"><option value="0">보통</option><option value="1">중요</option><option value="2">매우 중요</option></select>
+      </label>
+    </div>
+    <div class="alarm-box" id="taskAlarm"></div>
+    <div class="repeat-box" id="taskRepeat"></div>
+    <textarea name="note" placeholder="메모" rows="3"></textarea>
+    <div class="row end">
+      <button type="button" id="taskDelete" class="danger">삭제</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>취소</button>
+      <button value="save" class="primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

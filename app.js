@@ -1,0 +1,1204 @@
+'use strict';
+/* =========================================================
+   내 플래너 — 일정(Google 캘린더) · 할 일/메모(Google 스프레드시트) · 손글씨(Drive)
+   ========================================================= */
+
+// ---------- 유틸 ----------
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseYmd = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const hm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const DOW = ['일', '월', '화', '수', '목', '금', '토'];
+const fmtDate = s => { const d = parseYmd(s); return `${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})`; };
+const daysBetween = (a, b) => Math.round((parseYmd(b) - parseYmd(a)) / 864e5);
+
+/* ---------- 반복(루틴) 규칙 ----------
+   repeat = { freq:'DAILY'|'WEEKDAYS'|'WEEKLY'|'MONTHLY'|'YEARLY', interval, byday:['MO',..], bymonthday:[5,15],
+              endType:''|'until'|'count', until:'YYYY-MM-DD', count } */
+const CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+function occursOn(r, start, day) {
+  if (!r?.freq || !start || day < start) return false;
+  if (r.endType === 'until' && r.until && day > r.until) return false;
+  const s = parseYmd(start), iv = Math.max(1, +r.interval || 1);
+  const match = x => {
+    const diff = Math.round((x - s) / 864e5);
+    switch (r.freq) {
+      case 'DAILY': return diff % iv === 0;
+      case 'WEEKDAYS': return x.getDay() > 0 && x.getDay() < 6;
+      case 'WEEKLY': {
+        const days = r.byday?.length ? r.byday : [CODES[s.getDay()]];
+        return days.includes(CODES[x.getDay()]) && Math.floor((diff + s.getDay()) / 7) % iv === 0;
+      }
+      case 'MONTHLY': {
+        const days = r.bymonthday?.length ? r.bymonthday : [s.getDate()];
+        return days.includes(x.getDate()) && ((x.getFullYear() - s.getFullYear()) * 12 + x.getMonth() - s.getMonth()) % iv === 0;
+      }
+      case 'YEARLY': return x.getMonth() === s.getMonth() && x.getDate() === s.getDate() && (x.getFullYear() - s.getFullYear()) % iv === 0;
+    }
+    return false;
+  };
+  const d = parseYmd(day);
+  if (!match(d)) return false;
+  if (r.endType === 'count' && r.count) {
+    let n = 0;
+    for (const x = new Date(s); x <= d; x.setDate(x.getDate() + 1)) if (match(x) && ++n > r.count) return false;
+  }
+  return true;
+}
+function nextOccurrence(r, start, after) {
+  let d = addDays(after, 1);
+  for (let i = 0; i < 1500; i++, d = addDays(d, 1)) {
+    if (r.endType === 'until' && r.until && d > r.until) return '';
+    if (occursOn(r, start, d)) return d;
+  }
+  return '';
+}
+function toRRule(r, allDay) {
+  if (!r?.freq) return null;
+  const p = [];
+  if (r.freq === 'WEEKDAYS') p.push('FREQ=WEEKLY', 'BYDAY=MO,TU,WE,TH,FR');
+  else {
+    p.push('FREQ=' + r.freq);
+    if (r.interval > 1) p.push('INTERVAL=' + r.interval);
+    if (r.freq === 'WEEKLY' && r.byday?.length) p.push('BYDAY=' + r.byday.join(','));
+    if (r.freq === 'MONTHLY' && r.bymonthday?.length) p.push('BYMONTHDAY=' + r.bymonthday.join(','));
+  }
+  if (r.endType === 'until' && r.until) p.push('UNTIL=' + (allDay ? r.until.replace(/-/g, '') : new Date(r.until + 'T23:59:59').toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '')));
+  if (r.endType === 'count' && r.count) p.push('COUNT=' + r.count);
+  return 'RRULE:' + p.join(';');
+}
+function fromRRule(list) {
+  const s = (list || []).find(x => x.startsWith('RRULE:')); if (!s) return null;
+  const kv = Object.fromEntries(s.slice(6).split(';').map(x => x.split('=')));
+  const r = { freq: kv.FREQ, interval: +kv.INTERVAL || 1 };
+  if (!['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(r.freq) || kv.BYSETPOS || kv.BYMONTH || (kv.BYDAY && r.freq !== 'WEEKLY') || (list.length > 1)) return { unsupported: true };
+  if (kv.BYDAY) r.byday = kv.BYDAY.split(',');
+  if (kv.BYMONTHDAY) r.bymonthday = kv.BYMONTHDAY.split(',').map(Number);
+  if (r.freq === 'WEEKLY' && r.interval === 1 && r.byday?.join() === 'MO,TU,WE,TH,FR') { r.freq = 'WEEKDAYS'; delete r.byday; }
+  if (kv.UNTIL) {
+    const u = kv.UNTIL; r.endType = 'until';
+    r.until = u.length > 8 ? ymd(new Date(Date.UTC(+u.slice(0, 4), +u.slice(4, 6) - 1, +u.slice(6, 8), +u.slice(9, 11) || 0, +u.slice(11, 13) || 0))) : `${u.slice(0, 4)}-${u.slice(4, 6)}-${u.slice(6, 8)}`;
+  }
+  if (kv.COUNT) { r.endType = 'count'; r.count = +kv.COUNT; }
+  return r;
+}
+function repeatLabel(r) {
+  if (!r?.freq) return '';
+  const iv = r.interval > 1 ? r.interval : 0;
+  let s = {
+    DAILY: iv ? `${iv}일마다` : '매일',
+    WEEKDAYS: '평일',
+    WEEKLY: (iv ? `${iv}주마다 ` : '매주 ') + (r.byday || []).map(c => DOW[CODES.indexOf(c)]).join('·'),
+    MONTHLY: (iv ? `${iv}개월마다 ` : '매월 ') + (r.bymonthday || []).join('·') + '일',
+    YEARLY: '매년'
+  }[r.freq] || '';
+  if (r.endType === 'until' && r.until) s += ` · ${r.until.slice(0, 4)}.${+r.until.slice(5, 7)}.${+r.until.slice(8)}까지`;
+  if (r.endType === 'count' && r.count) s += ` · ${r.count}회만`;
+  return s;
+}
+
+// 반복 설정 UI (일정·할 일 다이얼로그 공용)
+function repeatBox(root, getStart) {
+  root.innerHTML = `
+    <label class="field">🔁 반복
+      <select data-r="freq">
+        <option value="">반복 안 함</option>
+        <option value="DAILY">매일</option>
+        <option value="WEEKDAYS">평일 (월~금)</option>
+        <option value="WEEKLY">매주 · 요일 선택</option>
+        <option value="MONTHLY">매월 · 날짜 선택</option>
+        <option value="YEARLY">매년</option>
+      </select>
+    </label>
+    <div class="r-more">
+      <div class="byday r-weekly">${DOW.map((d, i) => `<label><input type="checkbox" value="${CODES[i]}"><span>${d}</span></label>`).join('')}</div>
+      <label class="field r-monthly">반복할 날짜 (여러 개는 쉼표로)<input data-r="monthdays" inputmode="numeric" placeholder="예: 5, 15, 25"></label>
+      <div class="r-row r-interval"><input type="number" data-r="interval" min="1" max="99" value="1"><span data-r="unit"></span></div>
+      <div class="field">언제까지 반복할까요?</div>
+      <div class="endchips">
+        <label><input type="radio" name="end-${root.id}" value="" checked><span>♾️ 계속</span></label>
+        <label><input type="radio" name="end-${root.id}" value="until"><span>📅 날짜까지</span></label>
+        <label><input type="radio" name="end-${root.id}" value="count"><span>🔢 횟수만큼</span></label>
+      </div>
+      <label class="field r-until">이 날짜까지 반복<input type="date" data-r="until"></label>
+      <label class="field r-count">반복 횟수<input type="number" min="1" max="999" data-r="count" value="10"></label>
+      <p class="r-summary"></p>
+    </div>`;
+  const q = k => root.querySelector(`[data-r=${k}]`);
+  const boxes = [...root.querySelectorAll('.byday input')];
+  const ends = [...root.querySelectorAll('.endchips input')];
+  const endVal = () => (ends.find(x => x.checked) || ends[0]).value;
+  const setEnd = v => ends.forEach(x => x.checked = x.value === (v || ''));
+  const summary = () => {
+    const r = q('freq').value ? this_.get() : null;
+    root.querySelector('.r-summary').textContent = r ? `📌 ${repeatLabel(r)}${r.endType ? '' : ' · 끝나는 날 없이 계속'}` : '';
+  };
+  const refresh = () => {
+    const f = q('freq').value;
+    root.dataset.freq = f; root.dataset.end = endVal();
+    q('unit').textContent = { DAILY: '일마다', WEEKLY: '주마다', MONTHLY: '개월마다', YEARLY: '년마다' }[f] || '';
+    const sd = getStart() ? parseYmd(getStart()) : new Date();
+    if (f === 'WEEKLY' && !boxes.some(b => b.checked)) boxes[sd.getDay()].checked = true;
+    if (f === 'MONTHLY' && !q('monthdays').value.trim()) q('monthdays').value = sd.getDate();
+    if (endVal() === 'until' && !q('until').value) { const d = new Date(sd); d.setMonth(d.getMonth() + 3); q('until').value = ymd(d); }
+    summary();
+  };
+  root.addEventListener('change', () => { root.touched = true; refresh(); });
+  root.addEventListener('input', () => { root.touched = true; summary(); });
+  const this_ = {
+    set(r) {
+      r = r || {};
+      q('freq').value = r.freq || ''; q('interval').value = r.interval || 1;
+      boxes.forEach(b => b.checked = (r.byday || []).includes(b.value));
+      q('monthdays').value = (r.bymonthday || []).join(', ');
+      setEnd(r.endType); q('until').value = r.until || ''; q('count').value = r.count || 10;
+      refresh(); root.touched = false;
+    },
+    get() {
+      const freq = q('freq').value; if (!freq) return null;
+      const start = getStart() || ymd(new Date());
+      const r = { freq, interval: freq === 'WEEKDAYS' ? 1 : Math.max(1, parseInt(q('interval').value) || 1) };
+      if (freq === 'WEEKLY') { r.byday = boxes.filter(b => b.checked).map(b => b.value); if (!r.byday.length) r.byday = [CODES[parseYmd(start).getDay()]]; }
+      if (freq === 'MONTHLY') {
+        r.bymonthday = [...new Set(q('monthdays').value.split(/[,\s]+/).map(Number).filter(n => n >= 1 && n <= 31))].sort((a, b) => a - b);
+        if (!r.bymonthday.length) r.bymonthday = [parseYmd(start).getDate()];
+      }
+      const et = endVal();
+      if (et === 'until' && q('until').value) { r.endType = 'until'; r.until = q('until').value; }
+      if (et === 'count') { r.endType = 'count'; r.count = Math.max(1, parseInt(q('count').value) || 1); }
+      return r;
+    },
+    get touched() { return !!root.touched; }
+  };
+  return this_;
+}
+
+/* ---------- 알람 ----------
+   alarm = { mode:'off'|'custom'|'default', minutes:[10, 60] }  — Google 캘린더 알림으로 전달됨 */
+const ALARM_TIME = [[0, '정각'], [5, '5분 전'], [10, '10분 전'], [15, '15분 전'], [30, '30분 전'], [60, '1시간 전'], [120, '2시간 전'], [1440, '하루 전']];
+// 날짜만 정한 일정은 '그날 0시' 기준으로 계산됨 (Google 캘린더 규칙)
+const ALARM_DATE = [[0, '당일 0시'], [180, '전날 밤 9시'], [900, '전날 오전 9시'], [2340, '2일 전 오전 9시'], [9540, '1주 전 오전 9시']];
+const DEFAULT_MIN = { time: 10, date: 180 };
+
+function alarmLabel(a, dateOnly) {
+  if (!a || a.mode === 'off') return '';
+  if (a.mode === 'default') return '기본 알림';
+  const list = dateOnly ? ALARM_DATE : ALARM_TIME;
+  return a.minutes.map(m => (list.find(x => x[0] === m) || [m, m >= 1440 && m % 1440 === 0 ? `${m / 1440}일 전` : m >= 60 && m % 60 === 0 ? `${m / 60}시간 전` : `${m}분 전`])[1]).join(', ');
+}
+function alarmBox(root) {
+  const chips = (list, cls) => `<div class="achips ${cls}">${list.map(([m, t]) => `<label><input type="checkbox" value="${m}"><span>${t}</span></label>`).join('')}</div>`;
+  root.innerHTML = `
+    <div class="alarm-head"><b>🔔 알람</b><label class="switch"><input type="checkbox" data-a="on"><span></span></label></div>
+    <div class="a-more">
+      ${chips(ALARM_TIME, 'a-time')}${chips(ALARM_DATE, 'a-date')}
+      <p class="muted small a-note"></p>
+    </div>`;
+  const on = root.querySelector('[data-a=on]');
+  const boxes = kind => [...root.querySelectorAll(`.a-${kind} input`)];
+  let baseMode = 'custom';
+  const note = () => {
+    const kind = root.dataset.kind, picked = boxes(kind).filter(b => b.checked).length;
+    root.querySelector('.a-note').textContent = !picked
+      ? (baseMode === 'default' ? 'Google 캘린더 기본 알림 사용 중 (원하는 시간을 고르면 바뀝니다)' : '알림 시간을 하나 이상 골라 주세요')
+      : `알림은 Google 캘린더 앱으로 옵니다 · 최대 5개`;
+  };
+  const ensurePick = () => {
+    const kind = root.dataset.kind;
+    if (on.checked && baseMode !== 'default' && !boxes(kind).some(b => b.checked)) {
+      const b = boxes(kind).find(x => +x.value === DEFAULT_MIN[kind]); if (b) b.checked = true;
+    }
+  };
+  root.addEventListener('change', e => {
+    if (e.target === on) { root.classList.toggle('on', on.checked); if (on.checked && baseMode === 'off') baseMode = 'custom'; ensurePick(); }
+    else if (e.target.checked && boxes(root.dataset.kind).filter(b => b.checked).length > 5) { e.target.checked = false; toast('알람은 최대 5개까지 정할 수 있습니다'); }
+    else if (e.target.checked) baseMode = 'custom';
+    note();
+  });
+  return {
+    set(a, dateOnly) {
+      a = a || { mode: 'off', minutes: [] };
+      baseMode = a.mode;
+      root.dataset.kind = dateOnly ? 'date' : 'time';
+      on.checked = a.mode !== 'off'; root.classList.toggle('on', on.checked);
+      for (const k of ['time', 'date']) boxes(k).forEach(b => b.checked = a.mode === 'custom' && k === root.dataset.kind && a.minutes.includes(+b.value));
+      note();
+    },
+    setKind(dateOnly) { root.dataset.kind = dateOnly ? 'date' : 'time'; ensurePick(); note(); },
+    get() {
+      if (!on.checked) return { mode: 'off', minutes: [] };
+      const mins = boxes(root.dataset.kind).filter(b => b.checked).map(b => +b.value).sort((x, y) => x - y);
+      if (!mins.length) return baseMode === 'default' ? { mode: 'default', minutes: [] } : { mode: 'off', minutes: [] };
+      return { mode: 'custom', minutes: mins.slice(0, 5) };
+    }
+  };
+}
+// '⏰ 시간 지정 / 📅 날짜만' 전환 버튼
+function modeSwitch(root, onChange) {
+  const btns = [...root.querySelectorAll('button')];
+  let dateOnly = false;
+  const paint = () => btns.forEach(b => b.classList.toggle('active', (b.dataset.mode === 'date') === dateOnly));
+  btns.forEach(b => b.onclick = () => { dateOnly = b.dataset.mode === 'date'; paint(); onChange(dateOnly); });
+  return { set(v) { dateOnly = !!v; paint(); }, get dateOnly() { return dateOnly; } };
+}
+
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+// ---------- 로컬 저장소 (IndexedDB) ----------
+const DB = {
+  _db: null,
+  open() {
+    if (this._db) return Promise.resolve(this._db);
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('planner', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => { this._db = r.result; res(this._db); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  async get(k) {
+    const db = await this.open();
+    return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  },
+  async set(k, v) {
+    const db = await this.open();
+    return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  }
+};
+
+// ---------- 상태 ----------
+// items: { [id]: { id, type:'event'|'task'|'memo', updatedAt, deleted?, ... } }
+let state = { items: {} };
+const settings = Object.assign({ clientId: '', autoSync: true, folderId: '', sheetId: '', lastSync: 0 },
+  JSON.parse(localStorage.getItem('settings') || '{}'));
+const saveSettings = () => localStorage.setItem('settings', JSON.stringify(settings));
+
+const live = type => Object.values(state.items).filter(i => i.type === type && !i.deleted);
+
+let saveTimer, dbReady = false; // 저장된 데이터를 다 불러오기 전에는 덮어쓰지 않음
+function persist({ silent = false, sync = true } = {}) {
+  clearTimeout(saveTimer);
+  if (dbReady) saveTimer = setTimeout(() => DB.set('state', state).catch(e => console.error(e)), 150);
+  if (!silent) render();
+  if (sync) scheduleSync();
+}
+function upsert(item, opts) { item.updatedAt = Date.now(); state.items[item.id] = item; persist(opts); }
+function removeItem(id) {
+  const it = state.items[id]; if (!it) return;
+  it.deleted = true; it.updatedAt = Date.now();
+  if (it.type === 'event') it.dirty = true;
+  if (it.type === 'task' && it.gcalId) it.calDirty = true;
+  persist();
+}
+
+/* =========================================================
+   Google 인증 + API
+   ========================================================= */
+const SCOPES = [
+  'https://www.googleapis.com/auth/drive.file',      // 이 앱이 만든 파일만 접근 (스프레드시트, 손글씨)
+  'https://www.googleapis.com/auth/calendar.events'  // 캘린더 일정 읽기/쓰기
+].join(' ');
+
+class AuthError extends Error {}
+
+const G = {
+  client: null, token: null, exp: 0,
+  load() {
+    try { const t = JSON.parse(localStorage.getItem('gtoken') || 'null'); if (t && t.exp > Date.now() + 60000) { this.token = t.token; this.exp = t.exp; } } catch { }
+  },
+  valid() { return !!this.token && Date.now() < this.exp - 60000; },
+  ensureClient() {
+    if (!settings.clientId) throw new Error('설정에서 OAuth 클라이언트 ID를 먼저 입력하세요.');
+    if (!window.google?.accounts?.oauth2) throw new Error('Google 로그인 스크립트를 불러오지 못했습니다. 인터넷 연결을 확인하세요.');
+    if (!this.client || this.client._cid !== settings.clientId) {
+      this.client = google.accounts.oauth2.initTokenClient({ client_id: settings.clientId, scope: SCOPES, callback: () => { } });
+      this.client._cid = settings.clientId;
+    }
+    return this.client;
+  },
+  // 반드시 사용자 클릭(버튼)에서 호출해야 팝업이 차단되지 않음
+  login() {
+    return new Promise((res, rej) => {
+      let c; try { c = this.ensureClient(); } catch (e) { return rej(e); }
+      c.callback = r => {
+        if (r.error) return rej(new Error(r.error_description || r.error));
+        if (!google.accounts.oauth2.hasGrantedAllScopes(r, ...SCOPES.split(' '))) return rej(new Error('캘린더·드라이브 권한을 모두 허용해야 합니다.'));
+        this.token = r.access_token; this.exp = Date.now() + r.expires_in * 1000;
+        localStorage.setItem('gtoken', JSON.stringify({ token: this.token, exp: this.exp }));
+        res();
+      };
+      c.error_callback = e => rej(new Error(e.message || e.type || '로그인 취소'));
+      c.requestAccessToken({ prompt: '' });
+    });
+  },
+  logout() {
+    if (this.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(this.token, () => { });
+    this.token = null; this.exp = 0; localStorage.removeItem('gtoken');
+  },
+  async req(url, opts = {}, as = 'json') {
+    if (!this.valid()) throw new AuthError('로그인 필요');
+    const r = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + this.token, ...(opts.headers || {}) } });
+    if (r.status === 401) { this.token = null; localStorage.removeItem('gtoken'); throw new AuthError('로그인 만료'); }
+    if (!r.ok) { const e = new Error(`Google API ${r.status}: ${(await r.text()).slice(0, 300)}`); e.status = r.status; throw e; }
+    if (r.status === 204 || as === 'none') return null;
+    return as === 'text' ? r.text() : r.json();
+  }
+};
+G.load();
+
+const DRIVE = 'https://www.googleapis.com/drive/v3';
+const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+const SHEETS = 'https://sheets.googleapis.com/v4/spreadsheets';
+const CAL = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
+const FOLDER_NAME = '내 플래너';
+const SHEET_NAME = '내 플래너 DB';
+
+const Drive = {
+  async find(q) {
+    const r = await G.req(`${DRIVE}/files?q=${encodeURIComponent(q + ' and trashed=false')}&fields=files(id,name)&spaces=drive`);
+    return r.files[0]?.id || null;
+  },
+  async createMeta(meta) { return (await G.req(`${DRIVE}/files?fields=id`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(meta) })).id; },
+  async upload(name, parentId, blob, fileId) {
+    if (fileId) {
+      return (await G.req(`${UPLOAD}/files/${fileId}?uploadType=media&fields=id`, { method: 'PATCH', headers: { 'Content-Type': blob.type }, body: blob })).id;
+    }
+    const fd = new FormData();
+    fd.append('metadata', new Blob([JSON.stringify({ name, parents: [parentId] })], { type: 'application/json' }));
+    fd.append('file', blob);
+    return (await G.req(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', body: fd })).id;
+  },
+  download(id) { return G.req(`${DRIVE}/files/${id}?alt=media`, {}, 'json'); },
+  async exists(id) { try { const f = await G.req(`${DRIVE}/files/${id}?fields=id,trashed`); return !f.trashed; } catch (e) { if (e.status === 404) return false; throw e; } },
+  async ensureFolder() {
+    if (settings.folderId && await this.exists(settings.folderId)) return settings.folderId;
+    settings.folderId = await this.find(`name='${FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder'`)
+      || await this.createMeta({ name: FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' });
+    saveSettings(); return settings.folderId;
+  }
+};
+
+/* ---------- 스프레드시트 DB (할 일 · 메모) ---------- */
+const COLS = {
+  tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty'],
+  memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted']
+};
+const TYPE_OF = { tasks: 'task', memos: 'memo' };
+
+const Sheet = {
+  async ensure() {
+    const folder = await Drive.ensureFolder();
+    if (settings.sheetId && await Drive.exists(settings.sheetId)) return settings.sheetId;
+    let id = await Drive.find(`name='${SHEET_NAME}' and mimeType='application/vnd.google-apps.spreadsheet'`);
+    if (!id) {
+      id = await Drive.createMeta({ name: SHEET_NAME, mimeType: 'application/vnd.google-apps.spreadsheet', parents: [folder] });
+      await G.req(`${SHEETS}/${id}:batchUpdate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requests: [
+          { updateSheetProperties: { properties: { sheetId: 0, title: 'tasks', gridProperties: { frozenRowCount: 1 } }, fields: 'title,gridProperties.frozenRowCount' } },
+          { addSheet: { properties: { title: 'memos', gridProperties: { frozenRowCount: 1 } } } }
+        ] })
+      });
+    }
+    settings.sheetId = id; saveSettings(); return id;
+  },
+  async read(id) {
+    const r = await G.req(`${SHEETS}/${id}/values:batchGet?ranges=tasks!A1:Z&ranges=memos!A1:Z&valueRenderOption=UNFORMATTED_VALUE`);
+    const out = [];
+    r.valueRanges.forEach((vr, i) => {
+      const tab = i === 0 ? 'tasks' : 'memos';
+      const rows = vr.values || []; if (!rows.length) return;
+      const head = rows[0];
+      for (const row of rows.slice(1)) {
+        const o = { type: TYPE_OF[tab] };
+        head.forEach((h, j) => { if (h) o[h] = row[j] ?? ''; });
+        if (!o.id) continue;
+        o.updatedAt = Number(o.updatedAt) || 0;
+        o.deleted = o.deleted === true || o.deleted === 'TRUE';
+        if (tab === 'tasks') {
+          o.done = o.done === true || o.done === 'TRUE'; o.priority = Number(o.priority) || 0;
+          try { o.repeat = o.repeat ? JSON.parse(o.repeat) : null; } catch { o.repeat = null; }
+          o.repeatStart = String(o.repeatStart || ''); o.lastDone = String(o.lastDone || '');
+          try { o.alarm = o.alarm ? JSON.parse(o.alarm) : null; } catch { o.alarm = null; }
+          o.time = String(o.time || ''); o.gcalId = String(o.gcalId || ''); o.calDirty = o.calDirty === true || o.calDirty === 'TRUE';
+        }
+        else { o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; }
+        for (const k of ['title', 'note', 'text', 'due', 'date', 'inkFileId']) if (k in o) o[k] = String(o[k]);
+        out.push(o);
+      }
+    });
+    return out;
+  },
+  async write(id) {
+    const data = Object.entries(COLS).map(([tab, cols]) => {
+      const rows = Object.values(state.items).filter(i => i.type === TYPE_OF[tab])
+        .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
+        .map(i => cols.map(c => { const v = i[c]; return v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : v; }));
+      return { range: `${tab}!A1`, values: [cols, ...rows] };
+    });
+    await G.req(`${SHEETS}/${id}/values:batchClear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ranges: ['tasks!A1:Z', 'memos!A1:Z'] }) });
+    await G.req(`${SHEETS}/${id}/values:batchUpdate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ valueInputOption: 'RAW', data }) });
+  },
+  async sync() {
+    const id = await this.ensure();
+    const remote = await this.read(id);
+    // 1) 행 병합: 항목별로 updatedAt 이 더 최신인 쪽이 이김
+    for (const R of remote) {
+      const L = state.items[R.id];
+      if (!L) { state.items[R.id] = R.type === 'memo' ? { ...R, strokes: [], inkLocalAt: 0, inkSyncedAt: 0 } : R; continue; }
+      if (R.updatedAt > (L.updatedAt || 0)) {
+        state.items[R.id] = R.type === 'memo' ? { ...R, strokes: L.strokes || [], inkLocalAt: L.inkLocalAt || 0, inkSyncedAt: L.inkSyncedAt || 0 } : R;
+      } else if (R.type === 'memo' && !L.inkFileId && R.inkFileId) {
+        L.inkFileId = R.inkFileId;
+      }
+    }
+    // 2) 손글씨 파일 내려받기/올리기
+    const folder = settings.folderId;
+    for (const m of Object.values(state.items)) {
+      if (m.type !== 'memo' || m.deleted) continue;
+      const localAt = m.inkLocalAt || 0, rowAt = m.inkUpdatedAt || 0;
+      if (localAt < rowAt && m.inkFileId) {
+        try { const ink = await Drive.download(m.inkFileId); m.strokes = ink.strokes || []; m.height = ink.height || m.height; m.inkLocalAt = rowAt; m.inkSyncedAt = rowAt; }
+        catch (e) { if (e.status !== 404) throw e; }
+      } else if (localAt >= rowAt && localAt > (m.inkSyncedAt || 0)) {
+        const blob = new Blob([JSON.stringify({ v: 1, height: m.height, strokes: m.strokes || [] })], { type: 'application/json' });
+        try { m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, m.inkFileId || null); }
+        catch (e) { if (e.status !== 404) throw e; m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, null); }
+        m.inkUpdatedAt = localAt; m.inkSyncedAt = localAt;
+      }
+    }
+    // 3) 알람 켜진 할 일 → 캘린더 알림 반영
+    await Cal.pushTasks();
+    // 4) 30일 지난 삭제 기록 정리 후 시트에 쓰기
+    const cutoff = Date.now() - 30 * 864e5;
+    for (const [id, i] of Object.entries(state.items)) if (i.type !== 'event' && i.deleted && i.updatedAt < cutoff) delete state.items[id];
+    await this.write(id);
+  }
+};
+
+/* ---------- Google 캘린더 (일정) ---------- */
+const Cal = {
+  toG(e) {
+    const end = e.endDate && e.endDate >= e.date ? e.endDate : e.date;
+    const body = { summary: e.title, description: e.note || '' };
+    if (e.allDay || !e.time) {
+      body.start = { date: e.date }; body.end = { date: addDays(end, 1) };
+    } else {
+      let endTime = e.endTime;
+      if (!endTime || (end === e.date && endTime <= e.time)) { const d = new Date(`${e.date}T${e.time}`); d.setHours(d.getHours() + 1); endTime = hm(d); }
+      body.start = { dateTime: `${e.date}T${e.time}:00`, timeZone: TZ };
+      body.end = { dateTime: `${end}T${endTime}:00`, timeZone: TZ };
+    }
+    if (e.repeat?.freq) body.recurrence = [toRRule(e.repeat, e.allDay || !e.time)];
+    if (e.alarm) body.reminders = e.alarm.mode === 'default' ? { useDefault: true }
+      : { useDefault: false, overrides: e.alarm.mode === 'custom' ? e.alarm.minutes.slice(0, 5).map(m => ({ method: 'popup', minutes: m })) : [] };
+    return body;
+  },
+  fromG(g, base = {}) {
+    const e = { ...base, type: 'event', gcalId: g.id, title: g.summary || '(제목 없음)', note: g.description || '', link: g.htmlLink || '', recurring: !!g.recurringEventId, recurringId: g.recurringEventId || '', dirty: false, deleted: false };
+    delete e.repeat; delete e.seriesOp; delete e.repeatTouched;
+    const rm = g.reminders || { useDefault: true };
+    e.alarm = rm.useDefault ? { mode: 'default', minutes: [] }
+      : rm.overrides?.length ? { mode: 'custom', minutes: rm.overrides.map(o => o.minutes) } : { mode: 'off', minutes: [] };
+    if (g.start.date) {
+      e.allDay = true; e.date = g.start.date; e.endDate = addDays(g.end.date, -1); e.time = ''; e.endTime = '';
+    } else {
+      const s = new Date(g.start.dateTime), en = new Date(g.end.dateTime);
+      e.allDay = false; e.date = ymd(s); e.time = hm(s); e.endDate = ymd(en); e.endTime = hm(en);
+    }
+    e.updatedAt = Date.parse(g.updated) || Date.now();
+    if (!e.id) e.id = 'g_' + g.id;
+    return e;
+  },
+  range() {
+    const min = new Date(calCursor.getFullYear(), calCursor.getMonth() - 2, 1);
+    const max = new Date(calCursor.getFullYear(), calCursor.getMonth() + 7, 1);
+    return [min, max];
+  },
+  async push() {
+    for (const e of Object.values(state.items)) {
+      if (e.type !== 'event' || !e.dirty || !state.items[e.id]) continue;
+      // 반복 일정 '전체' 수정/삭제 → 원본(마스터) 일정에 적용
+      if (e.seriesOp && e.recurringId) {
+        const url = `${CAL}/${encodeURIComponent(e.recurringId)}`;
+        try {
+          if (e.seriesOp === 'delete') await G.req(url, { method: 'DELETE' }, 'none');
+          else {
+            const m = await G.req(url);
+            const ms = m.start.date || ymd(new Date(m.start.dateTime));   // 반복 시작일은 그대로 유지
+            const body = this.toG({ ...e, repeat: null, date: ms, endDate: addDays(ms, daysBetween(e.date, e.endDate || e.date)) });
+            if (e.repeatTouched) body.recurrence = e.repeat?.freq ? [toRRule(e.repeat, e.allDay || !e.time)] : [];
+            await G.req(url, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          }
+        } catch (err) { if (![404, 410].includes(err.status)) throw err; }
+        for (const x of Object.values(state.items)) if (x.type === 'event' && x.recurringId === e.recurringId && (x === e || !x.dirty)) delete state.items[x.id];
+        continue;   // 바로 뒤 pull 에서 새 반복 일정들을 다시 받아옴
+      }
+      if (e.deleted) {
+        if (e.gcalId) { try { await G.req(`${CAL}/${encodeURIComponent(e.gcalId)}`, { method: 'DELETE' }, 'none'); } catch (err) { if (![404, 410].includes(err.status)) throw err; } }
+        delete state.items[e.id]; continue;
+      }
+      const body = JSON.stringify(this.toG(e)), headers = { 'Content-Type': 'application/json' };
+      let g;
+      if (e.gcalId) {
+        try { g = await G.req(`${CAL}/${encodeURIComponent(e.gcalId)}`, { method: 'PATCH', headers, body }); }
+        catch (err) { if (![404, 410].includes(err.status)) throw err; g = await G.req(CAL, { method: 'POST', headers, body }); }
+      } else {
+        g = await G.req(CAL, { method: 'POST', headers, body });
+      }
+      if (g.recurrence?.length) delete state.items[e.id];   // 반복 일정은 pull 에서 날짜별로 받아옴
+      else state.items[e.id] = this.fromG(g, { id: e.id });
+    }
+  },
+  // 알람이 켜진 할 일 → Google 캘린더에 '✅ 제목' 항목을 만들어 알림을 받음
+  async pushTasks() {
+    const headers = { 'Content-Type': 'application/json' };
+    for (const t of Object.values(state.items)) {
+      if (t.type !== 'task' || !t.calDirty) continue;
+      const want = !t.deleted && t.due && t.alarm && t.alarm.mode !== 'off' && !(t.done && !t.repeat?.freq);
+      if (!want) {
+        if (t.gcalId) { try { await G.req(`${CAL}/${encodeURIComponent(t.gcalId)}`, { method: 'DELETE' }, 'none'); } catch (err) { if (![404, 410].includes(err.status)) throw err; } }
+        t.gcalId = '';
+      } else {
+        const body = this.toG({ title: '✅ ' + t.title, note: t.note || '', date: t.due, endDate: t.due, time: t.time || '', endTime: '', allDay: !t.time, repeat: t.repeat, alarm: t.alarm });
+        if (t.time) { const d = new Date(`${t.due}T${t.time}`); d.setMinutes(d.getMinutes() + 30); body.end.dateTime = `${ymd(d)}T${hm(d)}:00`; }
+        body.extendedProperties = { private: { plannerTask: t.id } };
+        body.transparency = 'transparent';   // 바쁨으로 표시하지 않음
+        let g;
+        if (t.gcalId) {
+          try { g = await G.req(`${CAL}/${encodeURIComponent(t.gcalId)}`, { method: 'PATCH', headers, body: JSON.stringify(body) }); }
+          catch (err) { if (![404, 410].includes(err.status)) throw err; }
+        }
+        if (!g) g = await G.req(CAL, { method: 'POST', headers, body: JSON.stringify(body) });
+        t.gcalId = g.id;
+      }
+      t.calDirty = false;
+    }
+  },
+  async pull() {
+    const [min, max] = this.range();
+    const got = new Set(); let pageToken = '';
+    do {
+      const qs = new URLSearchParams({ timeMin: min.toISOString(), timeMax: max.toISOString(), singleEvents: 'true', maxResults: '2500', showDeleted: 'false' });
+      if (pageToken) qs.set('pageToken', pageToken);
+      const r = await G.req(`${CAL}?${qs}`);
+      for (const g of r.items || []) {
+        if (g.status === 'cancelled' || !g.start) continue;
+        if (g.extendedProperties?.private?.plannerTask) continue;   // 할 일 알람용 항목은 할 일 탭에서 관리
+        got.add(g.id);
+        const local = Object.values(state.items).find(i => i.type === 'event' && i.gcalId === g.id);
+        if (local?.dirty) continue;
+        const e = this.fromG(g, local ? { id: local.id } : {});
+        state.items[e.id] = e;
+      }
+      pageToken = r.nextPageToken || '';
+    } while (pageToken);
+    // 캘린더에서 지워진 일정은 로컬에서도 제거
+    const minS = ymd(min), maxS = ymd(max);
+    for (const e of Object.values(state.items)) {
+      if (e.type === 'event' && e.gcalId && !e.dirty && !got.has(e.gcalId) && e.date >= minS && e.date < maxS) delete state.items[e.id];
+    }
+  }
+};
+
+/* ---------- 동기화 조정 ---------- */
+let syncing = false, syncAgain = false, syncTimer;
+function setStatus(kind, text) {
+  $('#syncDot').className = 'dot ' + (kind || '');
+  $('#syncText').textContent = text;
+}
+function idleStatus() {
+  if (!settings.clientId) return setStatus('', '연결 안 됨');
+  if (!G.valid()) return setStatus('err', '로그인 필요');
+  setStatus('ok', settings.lastSync ? '동기화됨 ' + hm(new Date(settings.lastSync)) : '연결됨');
+}
+function scheduleSync(delay = 2500) {
+  if (!settings.autoSync || !G.valid()) { idleStatus(); return; }
+  setStatus('busy', '대기 중…');
+  clearTimeout(syncTimer); syncTimer = setTimeout(syncAll, delay);
+}
+async function syncAll({ quiet = true } = {}) {
+  if (syncing) { syncAgain = true; return; }
+  if (!G.valid()) { idleStatus(); return; }
+  syncing = true; setStatus('busy', '동기화 중…');
+  try {
+    await Cal.push();
+    await Cal.pull();
+    await Sheet.sync();
+    settings.lastSync = Date.now(); saveSettings();
+    if (dbReady) await DB.set('state', state);
+    if (!quiet) toast('동기화 완료');
+    idleStatus();
+  } catch (e) {
+    console.error(e);
+    if (e instanceof AuthError) { setStatus('err', '로그인 필요'); if (!quiet) toast('Google 로그인이 필요합니다.'); }
+    else { setStatus('err', '동기화 오류'); toast('동기화 실패: ' + e.message.slice(0, 120), 5000); }
+  } finally {
+    syncing = false;
+    if (!Ink.open_) render(); else renderSettingsInfo();
+    if (syncAgain) { syncAgain = false; scheduleSync(500); }
+  }
+}
+async function loginAndSync() {
+  try { if (!G.valid()) await G.login(); await syncAll({ quiet: false }); }
+  catch (e) { toast(e.message, 4500); idleStatus(); }
+}
+
+/* =========================================================
+   화면
+   ========================================================= */
+let currentView = 'calendar';
+const TITLES = { calendar: '캘린더', tasks: '할 일', memos: '메모', settings: '설정' };
+function showView(v) {
+  currentView = v;
+  $$('.nav button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+  $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + v));
+  $('#viewTitle').textContent = TITLES[v];
+  render();
+}
+function render() {
+  if (currentView === 'calendar') renderCalendar();
+  else if (currentView === 'tasks') renderTasks();
+  else if (currentView === 'memos') renderMemos();
+  else renderSettingsInfo();
+}
+
+/* ---------- 캘린더 ---------- */
+let calCursor = new Date(); calCursor.setDate(1);
+let selectedDate = ymd(new Date());
+
+function eventsOn(day) {
+  return live('event').filter(e => e.repeat?.freq && !e.seriesOp
+    ? occursOn(e.repeat, e.date, day)                       // 아직 캘린더에 안 올라간 반복 일정
+    : e.date <= day && (e.endDate || e.date) >= day)
+    .sort((a, b) => (a.allDay ? '' : a.time || '').localeCompare(b.allDay ? '' : b.time || ''));
+}
+// 해당 날짜의 할 일 (반복 할 일은 앞으로 돌아올 날짜에도 미리 표시)
+function tasksOn(day) {
+  return live('task').filter(t => t.due === day || (t.repeat?.freq && !t.done && t.due && day > t.due && occursOn(t.repeat, t.repeatStart || t.due, day)));
+}
+function renderCalendar() {
+  const y = calCursor.getFullYear(), m = calCursor.getMonth();
+  $('#monthLabel').textContent = `${y}년 ${m + 1}월`;
+  const start = new Date(y, m, 1 - new Date(y, m, 1).getDay());
+  const today = ymd(new Date());
+  let html = '';
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(start); d.setDate(start.getDate() + i);
+    const k = ymd(d);
+    const items = [
+      ...eventsOn(k).map(e => ({ kind: 'event', title: e.title })),
+      ...tasksOn(k).map(t => ({ kind: 'task', title: t.title, done: t.done && t.due === k }))
+    ];
+    const cls = ['day', d.getMonth() !== m && 'other', d.getDay() === 0 && 'sun', d.getDay() === 6 && 'sat', k === today && 'today', k === selectedDate && 'sel'].filter(Boolean).join(' ');
+    html += `<div class="${cls}" data-date="${k}"><span class="num">${d.getDate()}</span>` +
+      items.slice(0, 3).map(it => `<span class="pill ${it.kind === 'task' ? 'task' : ''} ${it.done ? 'done' : ''}">${esc(it.title)}</span>`).join('') +
+      (items.length > 3 ? `<span class="pill more">+${items.length - 3}</span>` : '') + `</div>`;
+  }
+  $('#calGrid').innerHTML = html;
+  renderAgenda();
+}
+function renderAgenda() {
+  $('#agendaTitle').textContent = fmtDate(selectedDate);
+  const ev = eventsOn(selectedDate);
+  const tasks = tasksOn(selectedDate);
+  const memos = live('memo').filter(mm => mm.date === selectedDate);
+  if (!ev.length && !tasks.length && !memos.length) { $('#agendaList').innerHTML = '<div class="empty">일정이 없습니다</div>'; return; }
+  $('#agendaList').innerHTML =
+    ev.map(e => `<div class="agenda-item" data-event="${e.id}"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>`).join('') +
+    tasks.map(t => `<div class="agenda-item" data-task="${t.id}"><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${t.done ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`).join('') +
+    memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
+}
+$('#calGrid').addEventListener('click', e => {
+  const d = e.target.closest('.day'); if (!d) return;
+  selectedDate = d.dataset.date;
+  const dd = parseYmd(selectedDate);
+  if (dd.getMonth() !== calCursor.getMonth()) { calCursor = new Date(dd.getFullYear(), dd.getMonth(), 1); }
+  renderCalendar();
+});
+$('#calGrid').addEventListener('dblclick', e => { const d = e.target.closest('.day'); if (d) openEvent(null, d.dataset.date); });
+$('#agendaList').addEventListener('click', e => {
+  const it = e.target.closest('.agenda-item'); if (!it) return;
+  if (it.dataset.event) openEvent(state.items[it.dataset.event]);
+  else if (it.dataset.task) openTask(state.items[it.dataset.task]);
+  else if (it.dataset.memo) Ink.openMemo(state.items[it.dataset.memo]);
+});
+let monthPullTimer;
+function moveMonth(delta) {
+  calCursor = new Date(calCursor.getFullYear(), calCursor.getMonth() + delta, 1);
+  renderCalendar();
+  if (G.valid()) { clearTimeout(monthPullTimer); monthPullTimer = setTimeout(() => syncAll(), 700); }
+}
+$('#prevMonth').onclick = () => moveMonth(-1);
+$('#nextMonth').onclick = () => moveMonth(1);
+$('#todayBtn').onclick = () => { const t = new Date(); calCursor = new Date(t.getFullYear(), t.getMonth(), 1); selectedDate = ymd(t); renderCalendar(); };
+$('#addEventBtn').onclick = () => openEvent(null, selectedDate);
+$('#addTaskHereBtn').onclick = () => openTask(null, selectedDate);
+// 좌우 스와이프로 달 이동
+(() => {
+  let sx = 0, sy = 0;
+  const g = $('#calGrid');
+  g.addEventListener('touchstart', e => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
+  g.addEventListener('touchend', e => {
+    const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) moveMonth(dx < 0 ? 1 : -1);
+  });
+})();
+
+/* ---------- 일정 다이얼로그 ---------- */
+let editingEvent = null, seriesLoad = 0;
+const evRepeat = repeatBox($('#eventRepeat'), () => $('#eventForm').date.value);
+const evAlarm = alarmBox($('#eventAlarm'));
+const evMode = modeSwitch($('.modes[data-for=event]'), dateOnly => {
+  const f = $('#eventForm');
+  f.allDay.checked = dateOnly; $('#eventDialog').classList.toggle('all-day', dateOnly);
+  if (!dateOnly && !f.time.value) { const d = new Date(); d.setMinutes(0); d.setHours(d.getHours() + 1); f.time.value = hm(d); }
+  evAlarm.setKind(dateOnly);
+});
+const isInstance = ev => !!ev?.recurringId;
+function openEvent(ev, date) {
+  editingEvent = ev;
+  const f = $('#eventForm'), dlg = $('#eventDialog');
+  const now = new Date(); now.setMinutes(0); now.setHours(now.getHours() + 1);
+  const e = ev || { title: '', date, endDate: date, time: hm(now), endTime: '', allDay: false, note: '' };
+  f.title.value = e.title; f.date.value = e.date; f.endDate.value = e.endDate || e.date;
+  f.time.value = e.time || ''; f.endTime.value = e.endTime || ''; f.allDay.checked = !!e.allDay; f.note.value = e.note || '';
+  dlg.classList.toggle('all-day', !!e.allDay);
+  $('#eventDialogTitle').textContent = ev ? '일정 수정' : '새 일정';
+  $('#eventDelete').hidden = !ev;
+  // 반복 일정의 한 날짜를 연 경우: '이 날짜만 / 전체' 선택
+  $('#scopeBox').hidden = !isInstance(ev);
+  f.scope.value = 'one'; seriesLoad++;
+  evRepeat.set(isInstance(ev) ? null : ev?.repeat);
+  evMode.set(!!e.allDay);
+  evAlarm.set(ev ? ev.alarm || { mode: 'default', minutes: [] } : { mode: 'custom', minutes: [DEFAULT_MIN.time] }, !!e.allDay);
+  $('#eventRepeat').hidden = isInstance(ev);
+  eventSourceNote();
+  dlg.returnValue = '';
+  dlg.showModal();
+  if (!ev) f.title.focus();
+}
+function eventSourceNote(extra = '') {
+  const ev = editingEvent;
+  $('#eventSource').innerHTML = (ev?.gcalId
+    ? `Google 캘린더 일정${ev.link ? ` · <a href="${esc(ev.link)}" target="_blank" rel="noopener">캘린더에서 열기</a>` : ''}`
+    : (G.valid() ? '저장하면 Google 캘린더에 추가됩니다.' : 'Google 로그인 후 캘린더에 자동으로 올라갑니다.')) + extra;
+}
+$('#eventForm').addEventListener('change', e => {
+  if (e.target.name !== 'scope' || !isInstance(editingEvent)) return;
+  const all = e.target.value === 'all';
+  $('#eventRepeat').hidden = !all;
+  if (!all) { eventSourceNote(); return; }
+  eventSourceNote('<br>전체 수정: 제목·시간·메모·반복 규칙이 모든 날짜에 적용됩니다 (시작일은 유지).');
+  if (!G.valid()) { eventSourceNote('<br>⚠️ 오프라인이라 현재 반복 규칙을 불러오지 못했습니다. 반복을 바꾸려면 다시 선택하세요.'); return; }
+  const token = ++seriesLoad;
+  G.req(`${CAL}/${encodeURIComponent(editingEvent.recurringId)}`).then(m => {
+    if (token !== seriesLoad) return;
+    const r = fromRRule(m.recurrence);
+    if (r?.unsupported) { $('#eventRepeat').hidden = true; eventSourceNote('<br>이 일정의 반복 규칙은 복잡해서 Google 캘린더에서만 바꿀 수 있습니다. (제목·시간은 여기서 수정 가능)'); }
+    else evRepeat.set(r);
+  }).catch(err => console.error(err));
+});
+$('#eventForm').date.onchange = e => { const f = $('#eventForm'); if (!f.endDate.value || f.endDate.value < e.target.value) f.endDate.value = e.target.value; };
+$('#eventDialog').addEventListener('close', () => {
+  if ($('#eventDialog').returnValue !== 'save') return;
+  const f = $('#eventForm');
+  const e = editingEvent ? { ...editingEvent } : { id: uid(), type: 'event' };
+  Object.assign(e, {
+    title: f.title.value.trim() || '(제목 없음)', date: f.date.value, endDate: f.endDate.value && f.endDate.value >= f.date.value ? f.endDate.value : f.date.value,
+    allDay: f.allDay.checked, time: f.allDay.checked ? '' : f.time.value, endTime: f.allDay.checked ? '' : f.endTime.value, note: f.note.value, dirty: true, deleted: false
+  });
+  if (!e.allDay && !e.time) e.allDay = true;
+  e.alarm = evAlarm.get();
+  if (isInstance(editingEvent)) {
+    if (f.scope.value === 'all') { e.seriesOp = 'edit'; e.repeatTouched = evRepeat.touched && !$('#eventRepeat').hidden; e.repeat = evRepeat.get(); }
+    else { delete e.seriesOp; delete e.repeat; }
+  } else {
+    e.repeat = evRepeat.get();
+  }
+  selectedDate = e.date;
+  upsert(e);
+  if (e.repeat?.freq && !e.seriesOp) toast('🔁 ' + repeatLabel(e.repeat) + ' 반복 일정으로 저장했습니다');
+});
+$('#eventDelete').onclick = () => {
+  const ev = editingEvent; if (!ev) return;
+  const all = isInstance(ev) && $('#eventForm').scope.value === 'all';
+  if (!confirm((all ? '반복 일정 전체를 삭제할까요?' : isInstance(ev) ? '이 날짜의 일정만 삭제할까요?' : '이 일정을 삭제할까요?') + (ev.gcalId ? '\n(Google 캘린더에서도 삭제됩니다)' : ''))) return;
+  if (all) {
+    for (const x of live('event')) if (x.recurringId === ev.recurringId && x.id !== ev.id) x.deleted = true;   // 화면에서 바로 숨김
+    upsert({ ...ev, seriesOp: 'delete', deleted: true, dirty: true });
+  } else if (ev.gcalId) removeItem(ev.id);
+  else { delete state.items[ev.id]; persist(); }
+  $('#eventDialog').close('deleted');
+};
+
+/* ---------- 할 일 ---------- */
+let taskFilter = 'active';
+function renderTasks() {
+  const today = ymd(new Date());
+  let list = live('task');
+  if (taskFilter === 'active') list = list.filter(t => !t.done);
+  if (taskFilter === 'done') list = list.filter(t => t.done);
+  if (taskFilter === 'routine') list = list.filter(t => t.repeat?.freq);
+  list.sort((a, b) => (a.done - b.done) || ((a.due || '9999') .localeCompare(b.due || '9999')) || (b.priority - a.priority) || (b.updatedAt - a.updatedAt));
+  $('#taskList').innerHTML = list.length ? list.map(t => `
+    <li class="task-item ${t.done ? 'done' : ''}" data-id="${t.id}">
+      <input type="checkbox" ${t.done ? 'checked' : ''}>
+      <div class="body">
+        <div class="title">${t.priority ? `<span class="prio">${'!'.repeat(t.priority)}</span>` : ''}${esc(t.title)}</div>
+        ${t.due ? `<span class="badge ${!t.done && t.due < today ? 'over' : ''}">${t.due === today ? '오늘' : fmtDate(t.due)}${t.time ? ' ' + esc(t.time) : ''}${!t.done && t.due < today ? ' · 지남' : ''}</span>${t.alarm?.mode && t.alarm.mode !== 'off' ? `<span class="rep">🔔 ${esc(alarmLabel(t.alarm, !t.time))}</span>` : ''}` : ''}
+        ${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>${t.lastDone ? `<span class="badge"> · 최근 완료 ${t.lastDone === today ? '오늘' : fmtDate(t.lastDone)}</span>` : ''}` : ''}
+        ${t.note ? `<div class="badge">${esc(t.note.slice(0, 80))}</div>` : ''}
+      </div>
+    </li>`).join('') : `<div class="empty">${taskFilter === 'done' ? '완료한 할 일이 없습니다' : '할 일이 없습니다 🎉'}</div>`;
+}
+$('#taskList').addEventListener('click', e => {
+  const li = e.target.closest('.task-item'); if (!li) return;
+  const t = state.items[li.dataset.id];
+  if (e.target.type === 'checkbox') toggleTask(t, e.target.checked);
+  else openTask(t);
+});
+// 반복 할 일(루틴)은 완료하면 다음 날짜로 넘어감
+function toggleTask(t, done) {
+  if (done && t.repeat?.freq) {
+    const today = ymd(new Date());
+    const due = t.due || today;
+    const after = due > addDays(today, -1) ? due : addDays(today, -1);   // 밀린 루틴은 오늘 이후로
+    const next = nextOccurrence(t.repeat, t.repeatStart || due, after);
+    if (next) { upsert({ ...t, due: next, done: false, lastDone: today }); toast(`✅ 완료! 다음 루틴: ${fmtDate(next)}`); return; }
+    toast('반복이 끝난 루틴이라 완료 처리했습니다');
+  }
+  upsert({ ...t, done, lastDone: done ? ymd(new Date()) : t.lastDone || '', calDirty: t.calDirty || !!t.gcalId || (!done && t.alarm?.mode && t.alarm.mode !== 'off') });
+}
+$('#quickTask').addEventListener('submit', e => {
+  e.preventDefault();
+  const title = $('#quickTaskInput').value.trim(); if (!title) return;
+  upsert({ id: uid(), type: 'task', title, due: $('#quickTaskDue').value, done: false, priority: 0, note: '' });
+  $('#quickTaskInput').value = ''; $('#quickTaskInput').focus();
+});
+$$('.filters .chip').forEach(c => c.onclick = () => { taskFilter = c.dataset.filter; $$('.filters .chip').forEach(x => x.classList.toggle('active', x === c)); renderTasks(); });
+
+let editingTask = null;
+const taskRepeat = repeatBox($('#taskRepeat'), () => $('#taskForm').due.value);
+const taskAlarm = alarmBox($('#taskAlarm'));
+const taskMode = modeSwitch($('.modes[data-for=task]'), dateOnly => {
+  const f = $('#taskForm');
+  $('#taskDialog').classList.toggle('date-only', dateOnly);
+  if (!dateOnly && !f.time.value) f.time.value = '09:00';
+  if (!f.due.value) f.due.value = ymd(new Date());
+  taskAlarm.setKind(dateOnly);
+});
+function openTask(t, due = '') {
+  editingTask = t;
+  const f = $('#taskForm');
+  f.title.value = t?.title || ''; f.due.value = t ? t.due || '' : due; f.priority.value = String(t?.priority || 0); f.note.value = t?.note || '';
+  taskRepeat.set(t?.repeat);
+  f.time.value = t?.time || '';
+  taskMode.set(!t?.time); $('#taskDialog').classList.toggle('date-only', !t?.time);
+  taskAlarm.set(t?.alarm, !t?.time);
+  $('#taskDelete').hidden = !t;
+  $('#taskDialog').returnValue = '';
+  $('#taskDialog').showModal();
+}
+$('#taskDialog').addEventListener('close', () => {
+  if ($('#taskDialog').returnValue !== 'save') return;
+  const f = $('#taskForm');
+  const t = editingTask ? { ...editingTask } : { id: uid(), type: 'task', done: false };
+  Object.assign(t, { title: f.title.value.trim() || '(제목 없음)', due: f.due.value, priority: Number(f.priority.value), note: f.note.value });
+  t.time = taskMode.dateOnly ? '' : f.time.value;
+  t.alarm = taskAlarm.get();
+  if (t.alarm.mode !== 'off' && !t.due) t.due = ymd(new Date());
+  if (t.alarm.mode !== 'off' || t.gcalId) t.calDirty = true;
+  const r = taskRepeat.get();
+  if (r) {
+    if (!t.due) t.due = ymd(new Date());
+    if (taskRepeat.touched || !t.repeatStart || t.due !== editingTask?.due) {
+      // 시작일이 규칙에 안 맞으면(예: 화요일인데 월·수·금 선택) 가장 가까운 날짜로 맞춤
+      if (!occursOn(r, t.due, t.due)) t.due = nextOccurrence(r, t.due, t.due) || t.due;
+      t.repeatStart = t.due;
+    }
+    t.repeat = r; t.done = false;
+  } else { t.repeat = null; t.repeatStart = ''; }
+  upsert(t);
+  if (r) toast(`🔁 ${repeatLabel(r)} 루틴 · 다음: ${fmtDate(t.due)}`);
+});
+$('#taskDelete').onclick = () => { if (editingTask && confirm('이 할 일을 삭제할까요?')) { removeItem(editingTask.id); $('#taskDialog').close('deleted'); } };
+
+/* ---------- 메모 목록 ---------- */
+function renderMemos() {
+  const q = $('#memoSearch').value.trim().toLowerCase();
+  const list = live('memo').filter(m => !q || (m.title + ' ' + m.text).toLowerCase().includes(q)).sort((a, b) => b.updatedAt - a.updatedAt);
+  const grid = $('#memoGrid');
+  if (!list.length) { grid.innerHTML = `<div class="empty">${q ? '검색 결과가 없습니다' : '메모가 없습니다. 손글씨로 첫 메모를 써 보세요!'}</div>`; return; }
+  grid.innerHTML = list.map(m => `
+    <div class="memo-card" data-id="${m.id}">
+      <canvas width="400" height="300"></canvas>
+      <div class="meta"><b>${esc(m.title || '제목 없는 메모')}</b><p>${esc(m.text || '')}</p><p>${fmtDate(m.date)}</p></div>
+    </div>`).join('');
+  list.forEach((m, i) => renderThumb(grid.children[i].querySelector('canvas'), m));
+}
+$('#memoSearch').addEventListener('input', renderMemos);
+$('#memoGrid').addEventListener('click', e => { const c = e.target.closest('.memo-card'); if (c) Ink.openMemo(state.items[c.dataset.id]); });
+$('#newMemoBtn').onclick = () => Ink.openMemo(null);
+
+/* =========================================================
+   손글씨 엔진 (벡터 획 저장 → 어느 기기에서도 선명)
+   ========================================================= */
+const PAGE_W = 1000, PAGE_H = 1400, RES = 2;
+const COLORS = ['#111827', '#2563eb', '#dc2626', '#16a34a', '#9333ea', '#f59e0b'];
+const HL_COLORS = ['#fde047', '#86efac', '#93c5fd', '#f9a8d4'];
+
+function strokeStyle(ctx, s) {
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.globalCompositeOperation = s.tool === 'eraser' ? 'destination-out' : 'source-over';
+  ctx.globalAlpha = s.tool === 'highlighter' ? 0.35 : 1;
+  ctx.strokeStyle = ctx.fillStyle = s.tool === 'eraser' ? '#000' : s.color;
+}
+const baseWidth = s => s.tool === 'eraser' ? s.width * 6 : s.tool === 'highlighter' ? s.width * 5 : s.width;
+const pw = (s, p) => s.tool === 'pen' ? baseWidth(s) * (0.35 + 1.3 * p) : baseWidth(s);
+const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+
+// 펜/지우개: i번째 점까지 구간을 이어 그림 (압력에 따라 굵기 변화)
+function drawSeg(ctx, s, i) {
+  const P = s.points, p0 = P[Math.max(0, i - 2)], p1 = P[i - 1], p2 = P[i];
+  const a = mid(p0, p1), b = mid(p1, p2);
+  ctx.beginPath(); ctx.lineWidth = pw(s, (p1[2] + p2[2]) / 2);
+  ctx.moveTo(a[0], a[1]); ctx.quadraticCurveTo(p1[0], p1[1], b[0], b[1]); ctx.stroke();
+}
+function drawTail(ctx, s) {
+  const P = s.points, n = P.length;
+  if (n === 1) { ctx.beginPath(); ctx.arc(P[0][0], P[0][1], pw(s, P[0][2]) / 2, 0, Math.PI * 2); ctx.fill(); return; }
+  const a = mid(P[n - 2], P[n - 1]);
+  ctx.beginPath(); ctx.lineWidth = pw(s, P[n - 1][2]); ctx.moveTo(a[0], a[1]); ctx.lineTo(P[n - 1][0], P[n - 1][1]); ctx.stroke();
+}
+function drawStroke(ctx, s) {
+  ctx.save(); strokeStyle(ctx, s);
+  const P = s.points;
+  if (s.tool === 'highlighter') {
+    ctx.lineWidth = baseWidth(s); ctx.beginPath(); ctx.moveTo(P[0][0], P[0][1]);
+    if (P.length === 1) ctx.lineTo(P[0][0] + 0.1, P[0][1]);
+    for (let i = 1; i < P.length; i++) { const m = mid(P[i - 1], P[i]); ctx.quadraticCurveTo(P[i - 1][0], P[i - 1][1], m[0], m[1]); }
+    if (P.length > 1) ctx.lineTo(P[P.length - 1][0], P[P.length - 1][1]);
+    ctx.stroke();
+  } else {
+    for (let i = 1; i < P.length; i++) drawSeg(ctx, s, i);
+    drawTail(ctx, s);
+  }
+  ctx.restore();
+}
+function renderStrokes(ctx, strokes) { for (const s of strokes) if (s.points?.length) drawStroke(ctx, s); }
+function renderThumb(canvas, m) {
+  const ctx = canvas.getContext('2d'); const k = canvas.width / PAGE_W;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(k, 0, 0, k, 0, 0);
+  renderStrokes(ctx, m.strokes || []);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (!(m.strokes || []).length && m.text) {
+    ctx.fillStyle = '#6b7083'; ctx.font = '22px system-ui, sans-serif';
+    m.text.split('\n').slice(0, 9).forEach((l, i) => ctx.fillText(l.slice(0, 30), 16, 36 + i * 30));
+  }
+}
+
+const Ink = {
+  open_: false, memo: null, strokes: [], redoStack: [], cur: null, height: PAGE_H,
+  tool: 'pen', color: COLORS[0], hlColor: HL_COLORS[0], width: 3, penOnly: localStorage.getItem('penOnly') === '1',
+  base: $('#inkBase'), live: $('#inkLive'),
+  init() {
+    this.bctx = this.base.getContext('2d'); this.lctx = this.live.getContext('2d');
+    const L = this.live;
+    L.addEventListener('pointerdown', e => this.down(e));
+    L.addEventListener('pointermove', e => this.move(e));
+    L.addEventListener('pointerup', e => this.up(e));
+    L.addEventListener('pointercancel', e => this.up(e));
+    L.addEventListener('contextmenu', e => e.preventDefault());
+    $$('.seg button').forEach(b => b.onclick = () => { this.tool = b.dataset.tool; $$('.seg button').forEach(x => x.classList.toggle('active', x === b)); this.renderColors(); });
+    $('#penWidth').oninput = e => this.width = Number(e.target.value);
+    $('#undoBtn').onclick = () => this.undo();
+    $('#redoBtn').onclick = () => this.redo();
+    $('#clearInk').onclick = () => { if (this.strokes.length && confirm('손글씨를 모두 지울까요?')) { this.strokes = []; this.redoStack = []; this.redraw(); this.dirtyInk(); } };
+    $('#penOnly').checked = this.penOnly; L.classList.toggle('pen-only', this.penOnly);
+    $('#penOnly').onchange = e => { this.penOnly = e.target.checked; localStorage.setItem('penOnly', this.penOnly ? '1' : '0'); L.classList.toggle('pen-only', this.penOnly); };
+    $('#addPage').onclick = () => { this.height += PAGE_H; this.resize(); this.redraw(); this.dirtyInk(); };
+    $('#memoBack').onclick = () => this.close();
+    $('#memoDelete').onclick = () => { if (confirm('이 메모를 삭제할까요?')) { const id = this.memo.id; this.open_ = false; $('#memoEditor').classList.add('hidden'); if (state.items[id]) removeItem(id); else render(); } };
+    $('#memoPng').onclick = () => this.savePng();
+    $('#memoTitle').oninput = $('#memoText').oninput = () => { this.autoGrow(); this.dirtyMeta(); };
+    window.addEventListener('resize', () => this.open_ && this.fitLines());
+    document.addEventListener('keydown', e => {
+      if (!this.open_) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); }
+    });
+    this.renderColors();
+  },
+  renderColors() {
+    const list = this.tool === 'highlighter' ? HL_COLORS : COLORS;
+    const cur = this.tool === 'highlighter' ? this.hlColor : this.color;
+    $('#colors').style.visibility = this.tool === 'eraser' ? 'hidden' : 'visible';
+    $('#colors').innerHTML = list.map(c => `<button data-c="${c}" class="${c === cur ? 'active' : ''}" style="background:${c}" aria-label="색 ${c}"></button>`).join('');
+    $$('#colors button').forEach(b => b.onclick = () => { if (this.tool === 'highlighter') this.hlColor = b.dataset.c; else this.color = b.dataset.c; if (this.tool === 'eraser') this.tool = 'pen'; this.renderColors(); });
+  },
+  openMemo(m) {
+    if (!m) m = { id: uid(), type: 'memo', title: '', text: '', date: currentView === 'calendar' ? selectedDate : ymd(new Date()), height: PAGE_H, strokes: [], inkFileId: '', inkUpdatedAt: 0, inkLocalAt: 0, inkSyncedAt: 0, isNew: true };
+    this.memo = m; this.strokes = structuredClone(m.strokes || []); this.redoStack = []; this.height = m.height || PAGE_H;
+    this.changed = false;
+    $('#memoTitle').value = m.title || ''; $('#memoText').value = m.text || '';
+    $('#memoEditor').classList.remove('hidden'); this.open_ = true;
+    $('#editorBody').scrollTop = 0;
+    this.resize(); this.redraw(); this.autoGrow();
+  },
+  autoGrow() { const t = $('#memoText'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 300) + 'px'; },
+  resize() {
+    $('#paper').style.aspectRatio = `${PAGE_W} / ${this.height}`;
+    for (const [c, ctx] of [[this.base, this.bctx], [this.live, this.lctx]]) { c.width = PAGE_W * RES; c.height = this.height * RES; ctx.setTransform(RES, 0, 0, RES, 0, 0); }
+    this.fitLines();
+  },
+  fitLines() { const w = $('#paper').getBoundingClientRect().width || PAGE_W; $('#paper').style.backgroundSize = `100% ${w * 0.045}px`; },
+  redraw() { this.bctx.clearRect(0, 0, PAGE_W, this.height); renderStrokes(this.bctx, this.strokes); },
+  pos(e) {
+    const r = this.live.getBoundingClientRect(), k = PAGE_W / r.width;
+    const p = e.pointerType === 'mouse' || e.pressure === 0 ? 0.5 : e.pressure;
+    return [Math.round((e.clientX - r.left) * k * 10) / 10, Math.round((e.clientY - r.top) * k * 10) / 10, Math.round(p * 100) / 100];
+  },
+  down(e) {
+    if (this.penOnly && e.pointerType === 'touch') return;      // 손바닥/손가락 무시
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    this.live.setPointerCapture(e.pointerId);
+    const tool = e.pointerType === 'pen' && (e.buttons & 32) ? 'eraser' : this.tool; // 펜 뒤쪽 지우개 버튼
+    this.cur = { tool, color: tool === 'highlighter' ? this.hlColor : this.color, width: this.width, points: [this.pos(e)] };
+    this.pid = e.pointerId;
+  },
+  move(e) {
+    if (!this.cur || e.pointerId !== this.pid) return;
+    e.preventDefault();
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    const s = this.cur;
+    for (const ev of (evs.length ? evs : [e])) {
+      const p = this.pos(ev), last = s.points[s.points.length - 1];
+      if (Math.abs(p[0] - last[0]) + Math.abs(p[1] - last[1]) < 0.6) continue;
+      s.points.push(p);
+      if (s.tool !== 'highlighter') { this.bctx.save(); strokeStyle(this.bctx, s); drawSeg(this.bctx, s, s.points.length - 1); this.bctx.restore(); }
+    }
+    if (s.tool === 'highlighter') { this.lctx.clearRect(0, 0, PAGE_W, this.height); drawStroke(this.lctx, s); }
+  },
+  up(e) {
+    if (!this.cur || e.pointerId !== this.pid) return;
+    const s = this.cur; this.cur = null;
+    if (s.tool === 'highlighter') { this.lctx.clearRect(0, 0, PAGE_W, this.height); drawStroke(this.bctx, s); }
+    else { this.bctx.save(); strokeStyle(this.bctx, s); drawTail(this.bctx, s); this.bctx.restore(); }
+    this.strokes.push(s); this.redoStack = [];
+    this.dirtyInk();
+  },
+  undo() { if (!this.strokes.length) return; this.redoStack.push(this.strokes.pop()); this.redraw(); this.dirtyInk(); },
+  redo() { if (!this.redoStack.length) return; this.strokes.push(this.redoStack.pop()); this.redraw(); this.dirtyInk(); },
+  dirtyInk() { this.inkChanged = true; this.dirtyMeta(); },
+  dirtyMeta() { this.changed = true; clearTimeout(this._t); this._t = setTimeout(() => this.save(true), 1500); },
+  save(silent) {
+    clearTimeout(this._t);
+    if (!this.changed) return;
+    const m = { ...this.memo, title: $('#memoTitle').value.trim(), text: $('#memoText').value, height: this.height };
+    delete m.isNew;
+    if (this.inkChanged) { m.strokes = structuredClone(this.strokes); m.inkLocalAt = m.inkUpdatedAt = Date.now(); }
+    const empty = !m.title && !m.text && !m.strokes.length;
+    if (empty && this.memo.isNew) return;   // 아무것도 안 쓴 새 메모는 저장 안 함
+    this.memo = m; this.changed = false; this.inkChanged = false;
+    upsert(m, { silent });
+  },
+  close() {
+    this.save(true);
+    this.open_ = false; $('#memoEditor').classList.add('hidden');
+    render();
+  },
+  pngBlob() {
+    const off = document.createElement('canvas'); off.width = PAGE_W * RES; off.height = this.height * RES;
+    const o = off.getContext('2d'); o.setTransform(RES, 0, 0, RES, 0, 0); renderStrokes(o, this.strokes);
+    const out = document.createElement('canvas'); out.width = off.width; out.height = off.height;
+    const c = out.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height); c.drawImage(off, 0, 0);
+    return new Promise(r => out.toBlob(r, 'image/png'));
+  },
+  async savePng() {
+    const blob = await this.pngBlob();
+    const name = `${($('#memoTitle').value.trim() || '메모').replace(/[\\/:*?"<>|]/g, '_')}-${ymd(new Date())}.png`;
+    if (G.valid()) {
+      try { const folder = await Drive.ensureFolder(); await Drive.upload(name, folder, blob, null); toast(`Drive '${FOLDER_NAME}' 폴더에 이미지 저장됨`); return; }
+      catch (e) { toast('Drive 저장 실패, 기기에 저장합니다'); }
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+};
+
+/* =========================================================
+   설정
+   ========================================================= */
+function renderSettingsInfo() {
+  $('#clientIdInput').value = settings.clientId;
+  $('#autoSyncChk').checked = settings.autoSync;
+  const info = [];
+  if (!settings.clientId) info.push('먼저 README.md 의 안내대로 Google Cloud 에서 클라이언트 ID를 만들어 붙여넣으세요.');
+  else info.push(G.valid() ? '✅ Google 계정 연결됨' : '⚠️ 로그인이 필요합니다');
+  if (settings.lastSync) info.push('마지막 동기화: ' + new Date(settings.lastSync).toLocaleString('ko-KR'));
+  if (settings.sheetId) info.push(`<a href="https://docs.google.com/spreadsheets/d/${esc(settings.sheetId)}" target="_blank" rel="noopener">📊 스프레드시트(DB) 열기</a>`);
+  if (settings.folderId) info.push(`<a href="https://drive.google.com/drive/folders/${esc(settings.folderId)}" target="_blank" rel="noopener">📁 Drive 폴더 열기</a>`);
+  info.push('<a href="https://calendar.google.com" target="_blank" rel="noopener">📅 Google 캘린더 열기</a>');
+  $('#driveInfo').innerHTML = info.join('<br>');
+  idleStatus();
+}
+$('#saveClientId').onclick = () => {
+  settings.clientId = $('#clientIdInput').value.trim(); saveSettings(); G.client = null; renderSettingsInfo(); toast('저장됨');
+};
+$('#loginBtn').onclick = () => { if ($('#clientIdInput').value.trim() !== settings.clientId) $('#saveClientId').click(); loginAndSync(); };
+$('#logoutBtn').onclick = () => { G.logout(); renderSettingsInfo(); toast('로그아웃됨 (기기 데이터는 유지됩니다)'); };
+$('#syncNowBtn').onclick = loginAndSync;
+$('#syncBtn').onclick = () => { if (!settings.clientId) { showView('settings'); toast('클라이언트 ID를 먼저 설정하세요'); } else loginAndSync(); };
+$('#autoSyncChk').onchange = e => { settings.autoSync = e.target.checked; saveSettings(); };
+$('#exportBtn').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(state)], { type: 'application/json' }));
+  a.download = `planner-backup-${ymd(new Date())}.json`; a.click();
+};
+$('#importFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (!data.items) throw new Error('형식이 올바르지 않습니다');
+    for (const [id, it] of Object.entries(data.items)) if (!state.items[id] || (it.updatedAt || 0) > (state.items[id].updatedAt || 0)) state.items[id] = it;
+    persist(); toast('가져오기 완료');
+  } catch (err) { toast('가져오기 실패: ' + err.message); }
+  e.target.value = '';
+};
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#installBtn').hidden = false; });
+$('#installBtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('#installBtn').hidden = true; };
+
+/* =========================================================
+   시작
+   ========================================================= */
+$$('.nav button').forEach(b => b.onclick = () => showView(b.dataset.view));
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && G.valid() && Date.now() - settings.lastSync > 60000) syncAll();
+  if (document.visibilityState === 'hidden' && Ink.open_) Ink.save(true);
+});
+window.addEventListener('online', () => G.valid() && syncAll());
+
+(async function start() {
+  Ink.init();
+  render(); renderSettingsInfo();   // 화면 먼저 그리고
+  try {                              // 저장된 데이터 불러와서 다시 그림
+    const s = await Promise.race([DB.get('state'), new Promise((_, rej) => setTimeout(() => rej(new Error('IndexedDB 응답 없음')), 5000))]);
+    if (s?.items) { for (const [id, it] of Object.entries(state.items)) if (!s.items[id]) s.items[id] = it; state = s; render(); }
+    dbReady = true;
+  } catch (e) { console.error(e); toast('기기 저장소를 열지 못했습니다: ' + e.message); }
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => { });
+  if (G.valid() && dbReady) syncAll();
+})();
