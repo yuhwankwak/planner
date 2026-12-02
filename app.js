@@ -1584,14 +1584,38 @@ const SLICE_H = PAGE_H * 2;      // 아주 긴 이미지(긴 스크린샷)는 �
 const IMG_MAX_W = 1600;          // 불러온 사진은 가로 이 픽셀로 줄여 저장
 const PNG_MAX_H = PAGE_H * 10;   // Drive 자동 PNG 는 앞쪽 약 10쪽까지
 
+/* 펜 종류
+   pen 만년필(누르는 힘에 따라 굵기 변화) · ballpen 볼펜(거의 일정) · pencil 연필(옅은 흑연 느낌)
+   marker 마커(굵고 일정) · highlighter 형광펜(반투명) · eraser 지우개 */
+const TOOL_MUL = { pen: 1, ballpen: 1, pencil: 1, marker: 2.5, highlighter: 5, eraser: 6 };
+const TOOL_DEFAULTS = {
+  pen: { w: 3, c: '#111827' }, ballpen: { w: 2, c: '#2563eb' }, pencil: { w: 2, c: '#111827' },
+  marker: { w: 4, c: '#dc2626' }, highlighter: { w: 3, c: '#fde047' }, eraser: { w: 3 }
+};
+const _soft = new Map();
+// 연필: 색을 흰색 쪽으로 35% 섞어 흑연처럼 옅게
+function softColor(c) {
+  if (!_soft.has(c)) {
+    const n = parseInt(String(c).slice(1), 16);
+    const mix = v => Math.round(v + (255 - v) * 0.35);
+    _soft.set(c, /^#[0-9a-f]{6}$/i.test(c) ? `rgb(${mix(n >> 16 & 255)},${mix(n >> 8 & 255)},${mix(n & 255)})` : c);
+  }
+  return _soft.get(c);
+}
 function strokeStyle(ctx, s) {
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   ctx.globalCompositeOperation = s.tool === 'eraser' ? 'destination-out' : 'source-over';
   ctx.globalAlpha = s.tool === 'highlighter' ? 0.35 : 1;
-  ctx.strokeStyle = ctx.fillStyle = s.tool === 'eraser' ? '#000' : s.color;
+  ctx.strokeStyle = ctx.fillStyle = s.tool === 'eraser' ? '#000' : s.tool === 'pencil' ? softColor(s.color) : s.color;
 }
-const baseWidth = s => s.tool === 'eraser' ? s.width * 6 : s.tool === 'highlighter' ? s.width * 5 : s.width;
-const pw = (s, p) => s.tool === 'pen' ? baseWidth(s) * (0.35 + 1.3 * p) : baseWidth(s);
+const baseWidth = s => s.width * (TOOL_MUL[s.tool] || 1);
+const pw = (s, p) => {
+  const b = baseWidth(s);
+  if (s.tool === 'pen') return b * (0.35 + 1.3 * p);
+  if (s.tool === 'pencil') return b * (0.6 + 0.8 * p);
+  if (s.tool === 'ballpen') return b * (0.9 + 0.2 * p);
+  return b;
+};
 const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
 
 // 펜/지우개: i번째 점까지 구간을 이어 그림 (압력에 따라 굵기 변화)
@@ -1755,7 +1779,12 @@ const toBlobP = (c, type, q) => new Promise(r => c.toBlob(r, type, q));
 
 const Ink = {
   open_: false, memo: null, strokes: [], pages: [], assets: {}, redoStack: [], cur: null, height: PAGE_H,
-  tool: 'pen', color: COLORS[0], hlColor: HL_COLORS[0], width: 3, penOnly: localStorage.getItem('penOnly') === '1',
+  tool: 'pen', penOnly: localStorage.getItem('penOnly') === '1',
+  // 펜 종류마다 굵기·색을 따로 기억
+  ts: (() => { let saved = {}; try { saved = JSON.parse(localStorage.getItem('inkTools') || '{}'); } catch { }
+    return Object.fromEntries(Object.entries(TOOL_DEFAULTS).map(([k, v]) => [k, { ...v, ...(saved[k] || {}) }])); })(),
+  get width() { return this.ts[this.tool].w; },
+  saveTools() { localStorage.setItem('inkTools', JSON.stringify(this.ts)); },
   els: [], offs: [], mounted: new Map(),
   init() {
     const P = this.paper = $('#paper');
@@ -1771,8 +1800,8 @@ const Ink = {
     this.io = new IntersectionObserver(entries => {
       for (const en of entries) { const i = +en.target.dataset.i; en.isIntersecting ? this.mount(i) : this.unmount(i); }
     }, { root: $('#editorBody'), rootMargin: '120% 0px' });
-    $$('.seg button').forEach(b => b.onclick = () => { this.tool = b.dataset.tool; $$('.seg button').forEach(x => x.classList.toggle('active', x === b)); this.renderColors(); this.syncEraserUi(); });
-    $('#penWidth').oninput = e => { this.width = Number(e.target.value); if (this.tool === 'eraser') this.previewRing(); };
+    $$('.seg button').forEach(b => b.onclick = () => this.setTool(b.dataset.tool));
+    $('#penWidth').oninput = e => { this.ts[this.tool].w = Number(e.target.value); $('#penWidthVal').textContent = e.target.value; this.saveTools(); if (this.tool === 'eraser') this.previewRing(); };
     $('#undoBtn').onclick = () => this.undo();
     $('#redoBtn').onclick = () => this.redo();
     $('#clearInk').onclick = () => { if (this.strokes.length && confirm('손글씨를 모두 지울까요?\n(불러온 사진·PDF는 그대로 둡니다)')) { this.strokes = []; this.redoStack = []; this.redraw(); this.dirtyInk(); } };
@@ -1800,14 +1829,20 @@ const Ink = {
       if (!this.open_) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); }
     });
-    this.renderColors();
+    this.setTool(this.tool);
+  },
+  setTool(tool) {
+    this.tool = tool;
+    $$('.seg button').forEach(x => x.classList.toggle('active', x.dataset.tool === tool));
+    $('#penWidth').value = this.width; $('#penWidthVal').textContent = this.width;
+    this.renderColors(); this.syncEraserUi();
   },
   renderColors() {
     const list = this.tool === 'highlighter' ? HL_COLORS : COLORS;
-    const cur = this.tool === 'highlighter' ? this.hlColor : this.color;
+    const cur = this.ts[this.tool].c;
     $('#colors').style.visibility = this.tool === 'eraser' ? 'hidden' : 'visible';
     $('#colors').innerHTML = list.map(c => `<button data-c="${c}" class="${c === cur ? 'active' : ''}" style="background:${c}" aria-label="색 ${c}"></button>`).join('');
-    $$('#colors button').forEach(b => b.onclick = () => { if (this.tool === 'highlighter') this.hlColor = b.dataset.c; else this.color = b.dataset.c; if (this.tool === 'eraser') this.tool = 'pen'; this.renderColors(); });
+    $$('#colors button').forEach(b => b.onclick = () => { if (this.tool === 'eraser') return; this.ts[this.tool].c = b.dataset.c; this.saveTools(); this.renderColors(); });
   },
   async openMemo(m) {
     if (this.opening || this.open_) return;
@@ -1983,7 +2018,7 @@ const Ink = {
   dropAssets(ids) { for (const aid of ids) Assets.del(aid); },
 
   /* ----- 지우개 테두리 ----- */
-  ringSize() { return baseWidth({ tool: 'eraser', width: this.width }) * this.paper.getBoundingClientRect().width / PAGE_W; },
+  ringSize() { return baseWidth({ tool: 'eraser', width: this.ts.eraser.w }) * this.paper.getBoundingClientRect().width / PAGE_W; },
   updRing(e) {
     if (this.penOnly && e.pointerType === 'touch') return;
     const erasing = this.cur ? this.cur.tool === 'eraser' : (this.tool === 'eraser' || (e.pointerType === 'pen' && (e.buttons & 32)));
@@ -2013,7 +2048,8 @@ const Ink = {
     e.preventDefault();
     this.paper.setPointerCapture(e.pointerId);
     const tool = e.pointerType === 'pen' && (e.buttons & 32) ? 'eraser' : this.tool; // 펜 뒤쪽 지우개 버튼
-    this.cur = { tool, color: tool === 'highlighter' ? this.hlColor : this.color, width: this.width, points: [this.pos(e)] };
+    const t = this.ts[tool];
+    this.cur = { tool, color: t.c || '#000', width: t.w, points: [this.pos(e)] };
     this.pid = e.pointerId;
   },
   move(e) {

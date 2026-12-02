@@ -160,12 +160,16 @@
   </div>
   <div class="tools">
     <div class="seg">
-      <button data-tool="pen" class="active" title="펜">✒️</button>
+      <button data-tool="pen" class="active" title="만년필 (누르는 힘에 따라 굵기 변화)">✒️</button>
+      <button data-tool="ballpen" title="볼펜 (일정한 굵기)">🖊️</button>
+      <button data-tool="pencil" title="연필">✏️</button>
+      <button data-tool="marker" title="마커 (굵은 사인펜)">🖌️</button>
       <button data-tool="highlighter" title="형광펜">🖍️</button>
       <button data-tool="eraser" title="지우개">🧽</button>
     </div>
     <div class="colors" id="colors"></div>
-    <input type="range" id="penWidth" min="1" max="12" value="3" title="굵기">
+    <input type="range" id="penWidth" min="1" max="12" value="3" title="굵기 (펜마다 따로 기억)">
+    <span id="penWidthVal" class="width-val">3</span>
     <button id="undoBtn" class="icon" title="실행 취소">↶</button>
     <button id="redoBtn" class="icon" title="다시 실행">↷</button>
     <button id="clearInk" class="ghost" title="손글씨 전체 지우기 (불러온 사진·PDF는 그대로)">전체 지우기</button>
@@ -262,6 +266,6 @@
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=23"></script>
+<script src="app.js?v=24"></script>
 </body>
 </html>
