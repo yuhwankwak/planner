@@ -56,8 +56,7 @@
         <div class="agenda-head">
           <h3 id="agendaTitle"></h3>
           <div class="row">
-            <button id="addTaskHereBtn" class="ghost">+ 할 일</button>
-            <button id="addEventBtn" class="primary">+ 일정</button>
+            <button id="addHereBtn" class="primary" title="할 일 추가 (끝나는 시간·장소가 필요하면 창에서 '캘린더 일정으로')">+ 추가</button>
           </div>
         </div>
         <div id="agendaList"></div>
@@ -84,6 +83,7 @@
       <button data-filter="active" class="chip">진행 중</button>
       <button data-filter="routine" class="chip">🔁 루틴</button>
       <button data-filter="done" class="chip">완료</button>
+      <label class="check small ev-toggle" title="기간 보기에서 Google 캘린더 일정도 같이 보여 줌"><input type="checkbox" id="showEvents" checked> 📅 일정도 보기</label>
     </div>
     <ul id="taskList" class="list"></ul>
   </section>
@@ -187,6 +187,10 @@
   <form method="dialog" id="eventForm">
     <h3 id="eventDialogTitle">일정</h3>
     <input name="title" placeholder="제목" required autocomplete="off">
+    <div class="toggles">
+      <label class="tchip done-chip"><input type="checkbox" name="done"><span>✅ 완료</span></label>
+      <button type="button" id="toTaskBtn" class="ghost small switch-btn">✅ 할 일로 만들기</button>
+    </div>
     <input type="checkbox" name="allDay" hidden>
     <div class="modes" data-for="event">
       <button type="button" data-mode="time">⏰ 시간 지정</button>
@@ -202,6 +206,7 @@
       <label class="check"><input type="radio" name="scope" value="one" checked> 이 날짜만</label>
       <label class="check"><input type="radio" name="scope" value="all"> 반복 일정 전체</label>
     </div>
+    <input name="location" placeholder="장소 (선택)" autocomplete="off">
     <div class="alarm-box" id="eventAlarm"></div>
     <div class="repeat-box" id="eventRepeat"></div>
     <textarea name="note" placeholder="메모" rows="3"></textarea>
@@ -224,6 +229,7 @@
       <label class="tchip done-chip"><input type="checkbox" name="done"><span>✅ 완료</span></label>
       <label class="tchip"><input type="checkbox" name="dday"><span>🎯 D-Day 표시</span></label>
       <label class="tchip"><input type="checkbox" name="gantt"><span>📊 간트 차트에 표시</span></label>
+      <button type="button" id="toEventBtn" class="ghost small switch-btn" title="끝나는 시간·장소가 있는 약속은 Google 캘린더 일정으로">📅 캘린더 일정으로</button>
     </div>
     <label class="field dday-field" id="ddayField" hidden>🎯 D-Day 날짜 <small>(마감일과 다르게 정할 수 있어요)</small><input type="date" name="ddayDate"></label>
     <div class="modes" data-for="task">
@@ -266,6 +272,6 @@
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=25"></script>
+<script src="app.js?v=26"></script>
 </body>
 </html>
