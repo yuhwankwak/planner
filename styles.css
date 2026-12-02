@@ -177,7 +177,6 @@ main { padding: 0 16px calc(var(--nav-h) + 24px + env(safe-area-inset-bottom)); 
   background-color: var(--paper); touch-action: none; cursor: crosshair;
   --line-gap: 40px; /* JS가 화면 폭에 맞춰 조정 */
 }
-.paper.pen-only { touch-action: pan-y; }
 .paper.erasing { cursor: none; }
 /* 지우개 테두리: 지워지는 범위 (밝은 배경·어두운 배경 모두 보이도록 검정+흰색 이중선) */
 #eraserRing { position: fixed; z-index: 30; display: none; pointer-events: none; border-radius: 50%; transform: translate(-50%, -50%);
@@ -188,6 +187,10 @@ main { padding: 0 16px calc(var(--nav-h) + 24px + env(safe-area-inset-bottom)); 
 .paper .page.has-bg { background: #fff; }
 .paper .page + .page::before { content: ''; position: absolute; left: 0; right: 0; top: 0; border-top: 2px dashed var(--line); z-index: 3; pointer-events: none; }
 .paper .page canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.paper .page .pg-del { position: absolute; top: 8px; right: 8px; z-index: 4; width: 30px; height: 30px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; font-size: 14px; line-height: 1; cursor: pointer; touch-action: manipulation;
+  background: rgba(255, 255, 255, .85); color: #6b7083; border: 1px solid rgba(0, 0, 0, .12); box-shadow: 0 1px 3px rgba(0,0,0,.15); opacity: .75; }
+.paper .page .pg-del:hover { opacity: 1; color: #dc2626; }
 .paper .page .pg-no { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: var(--muted); z-index: 3; pointer-events: none; }
 .wide { width: 100%; justify-content: center; margin-top: 12px; }
 

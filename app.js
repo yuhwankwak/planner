@@ -679,8 +679,13 @@ const Sheet = {
           const blob = await Assets.get(aid); if (!blob) continue;
           a.fileId = await Drive.upload(`메모첨부 ${m.date || ''} ${fileSafe(a.name)}`.trim(), folder, blob, null); added = true;
         }
+        // 지운 쪽의 원본 파일은 휴지통으로 (편집 중인 메모는 '나가기'로 되돌릴 수 있으니 닫은 뒤에)
+        if (ink.trashFiles.length && !(Ink.open_ && Ink.memo?.id === m.id)) {
+          for (const fid of ink.trashFiles) await Drive.trash(fid);
+          ink.trashFiles = []; added = true;
+        }
         if (added) await InkStore.put(m.id, ink);
-        const blob = new Blob([JSON.stringify(ink)], { type: 'application/json' });
+        const blob = new Blob([JSON.stringify({ ...ink, trashFiles: undefined })], { type: 'application/json' });
         try { m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, m.inkFileId || null); }
         catch (e) { if (e.status !== 404) throw e; m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, null); }
         m.inkUpdatedAt = localAt; m.inkSyncedAt = localAt;
@@ -1675,6 +1680,7 @@ function normInk(ink, fallbackH) {
     o.pages = Array.from({ length: n }, () => ({ h: PAGE_H }));
   }
   o.height = o.pages.reduce((a, p) => a + p.h, 0);
+  o.trashFiles = ink?.trashFiles || [];   // 쪽을 지워 더 이상 안 쓰는 원본 → 다음 동기화 때 Drive 휴지통으로
   return o;
 }
 const inkHasBg = ink => !!ink?.pages?.some(p => p.bg);
@@ -1795,6 +1801,7 @@ const Ink = {
     P.addEventListener('pointerup', e => { this.up(e); if (e.pointerType === 'touch') this.hideRing(); });
     P.addEventListener('pointercancel', e => { this.up(e); this.hideRing(); });
     P.addEventListener('pointerleave', () => { if (!this.cur) this.hideRing(); });
+    P.addEventListener('click', e => { const b = e.target.closest('.pg-del'); if (b) this.deletePage(+b.dataset.del); });
     P.addEventListener('contextmenu', e => e.preventDefault());
     // 화면 근처(위아래 한두 쪽)에 들어온 쪽만 그림판을 만들고, 멀어지면 없앰
     this.io = new IntersectionObserver(entries => {
@@ -1806,7 +1813,7 @@ const Ink = {
     $('#redoBtn').onclick = () => this.redo();
     $('#clearInk').onclick = () => { if (this.strokes.length && confirm('손글씨를 모두 지울까요?\n(불러온 사진·PDF는 그대로 둡니다)')) { this.strokes = []; this.redoStack = []; this.redraw(); this.dirtyInk(); } };
     $('#penOnly').checked = this.penOnly; P.classList.toggle('pen-only', this.penOnly);
-    $('#penOnly').onchange = e => { this.penOnly = e.target.checked; localStorage.setItem('penOnly', this.penOnly ? '1' : '0'); P.classList.toggle('pen-only', this.penOnly); };
+    $('#penOnly').onchange = e => this.setPenOnly(e.target.checked);
     $('#addPage').onclick = () => { this.addPages([{ h: PAGE_H }]); this.dirtyInk(); };
     $('#memoImportBtn').onclick = () => $('#memoImport').click();
     $('#memoImport').onchange = async e => { const files = [...e.target.files]; e.target.value = ''; if (files.length) await this.importFiles(files); };
@@ -1861,7 +1868,8 @@ const Ink = {
     ink = normInk(ink, m.height);
     this.memo = m; this.redoStack = [];
     this.strokes = structuredClone(ink.strokes); this.pages = structuredClone(ink.pages); this.assets = structuredClone(ink.assets);
-    this.origInk = structuredClone({ strokes: ink.strokes, pages: ink.pages, assets: ink.assets });
+    this.origInk = structuredClone({ strokes: ink.strokes, pages: ink.pages, assets: ink.assets, trashFiles: ink.trashFiles });
+    this.trashFiles = [...ink.trashFiles]; this.removedAids = new Set();
     this.changed = false; this.inkChanged = false;
     // '나가기(저장 안 함)'용: 열 때 상태를 기억
     this.orig = structuredClone(m); this.wasNew = !!m.isNew; this.savedOnce = false; this.inkTouched = false;
@@ -1904,8 +1912,36 @@ const Ink = {
     const p = this.pages[i], d = document.createElement('div');
     d.className = 'page ' + (p.bg ? 'has-bg' : 'blank'); d.dataset.i = i;
     d.style.aspectRatio = `${PAGE_W} / ${p.h}`;
-    if (this.pages.length > 1) d.innerHTML = `<span class="pg-no">${i + 1}</span>`;
+    d.innerHTML = this.pageChrome(i);
     return d;
+  },
+  // 쪽 번호와 '이 쪽 삭제' 버튼 (쪽이 여러 개이거나 불러온 사진·PDF 쪽일 때)
+  pageChrome(i) {
+    const many = this.pages.length > 1, bg = !!this.pages[i].bg;
+    return (many ? `<span class="pg-no">${i + 1}</span>` : '') +
+      (many || bg ? `<button type="button" class="pg-del" data-del="${i}" title="이 쪽 삭제 (이 쪽에 쓴 필기도 함께 지워짐)" aria-label="${i + 1}쪽 삭제">✕</button>` : '');
+  },
+  deletePage(i) {
+    const p = this.pages[i]; if (!p) return;
+    const what = p.bg ? (this.assets[p.bg.a]?.type === 'application/pdf' ? `PDF ${p.bg.p}쪽` : '이 사진') : '이 쪽';
+    if (!confirm(`${what}을(를) 메모에서 삭제할까요?
+이 쪽에 쓴 필기도 함께 지워집니다.`)) return;
+    const off = this.offs[i], h = p.h;
+    // 이 쪽에 있던 획은 지우고, 아래쪽 획은 지운 높이만큼 위로 올림
+    const next = [];
+    for (const s of this.strokes) {
+      const [lo, hi] = strokeYRange(s), c = (lo + hi) / 2;
+      if (c >= off && c < off + h) continue;
+      next.push(c >= off + h ? { ...s, points: s.points.map(q => [q[0], Math.round((q[1] - h) * 10) / 10, q[2]]) } : s);
+    }
+    this.strokes = next; this.redoStack = [];
+    this.pages.splice(i, 1);
+    if (!this.pages.length) this.pages.push({ h: PAGE_H });
+    const keep = Math.min(i, this.pages.length - 1);
+    this.buildPages();
+    this.dirtyInk();
+    requestAnimationFrame(() => this.els[keep]?.scrollIntoView({ block: 'start' }));
+    toast('삭제했습니다');
   },
   buildPages() {
     this.teardown();
@@ -1918,7 +1954,7 @@ const Ink = {
   addPages(newPages) {
     const start = this.pages.length;
     this.pages.push(...newPages); this.calcOffs();
-    if (start === 1 && this.els[0] && !this.els[0].querySelector('.pg-no')) this.els[0].insertAdjacentHTML('beforeend', '<span class="pg-no">1</span>');
+    if (start === 1 && this.els[0] && !this.els[0].querySelector('.pg-no')) { this.els[0].querySelector('.pg-del')?.remove(); this.els[0].insertAdjacentHTML('beforeend', this.pageChrome(0)); }
     for (let i = start; i < this.pages.length; i++) { const el = this.pageEl(i); this.els.push(el); this.paper.append(el); this.io.observe(el); }
     return start;
   },
@@ -2042,17 +2078,70 @@ const Ink = {
     const p = e.pointerType === 'mouse' || e.pressure === 0 ? 0.5 : e.pressure;
     return [Math.round((e.clientX - r.left) * k * 10) / 10, Math.round((e.clientY - r.top) * k * 10) / 10, Math.round(p * 100) / 100];
   },
+  setPenOnly(on) {
+    this.penOnly = on; localStorage.setItem('penOnly', on ? '1' : '0');
+    $('#penOnly').checked = on; this.paper.classList.toggle('pen-only', on);
+  },
+  /* ----- 손가락으로 페이지 넘기기 -----
+     펜으로만 쓰기: 손가락 한 개로 넘김 / 아니면: 손가락 한 개는 필기, 두 개로 넘김.
+     스크롤은 앱이 직접 처리 (브라우저 스크롤에 맡기면 펜 획까지 스크롤로 바뀌는 기기가 있어서) */
+  touches: new Map(), scr: null,
+  startScroll() {
+    cancelAnimationFrame(this._fling);
+    const ys = [...this.touches.values()].map(t => t.y);
+    this.scr = { y: ys.reduce((a, b) => a + b, 0) / ys.length, n: ys.length, v: 0, t: performance.now() };
+  },
+  moveScroll() {
+    const ys = [...this.touches.values()].map(t => t.y), y = ys.reduce((a, b) => a + b, 0) / ys.length;
+    const sc = this.scr, now = performance.now();
+    if (ys.length !== sc.n) { sc.y = y; sc.n = ys.length; sc.t = now; return; }   // 손가락 수가 바뀌면 기준만 다시 잡음
+    const dy = y - sc.y, body = $('#editorBody');
+    body.scrollTop -= dy;
+    const dt = Math.max(8, now - sc.t), v = Math.max(-3, Math.min(3, dy / dt)); sc.v = 0.8 * v + 0.2 * sc.v; sc.y = y; sc.t = now;
+  },
+  endScroll() {   // 손을 떼면 관성으로 조금 더 미끄러짐
+    const body = $('#editorBody'); let v = this.scr?.v || 0, t = performance.now();
+    this.scr = null;
+    if (Math.abs(v) < 0.05) return;
+    const step = now => { const dt = now - t; t = now; body.scrollTop -= v * dt; v *= Math.pow(0.995, dt); if (Math.abs(v) > 0.02) this._fling = requestAnimationFrame(step); };
+    this._fling = requestAnimationFrame(step);
+  },
+  // 필기 중이던 획을 취소 (두 번째 손가락이 닿아 넘기기로 바뀔 때)
+  cancelStroke() { this.cur = null; for (const [i, rec] of this.mounted) rec.live.getContext('2d').clearRect(0, this.offs[i], PAGE_W, this.pages[i].h); this.redraw(); },
   down(e) {
-    if (this.penOnly && e.pointerType === 'touch') return;      // 손바닥/손가락 무시
+    if (e.target.closest?.('.pg-del')) return;   // '이 쪽 삭제' 버튼은 필기로 치지 않음
+    cancelAnimationFrame(this._fling);   // 미끄러지던 화면은 다시 닿으면 멈춤
+    if (e.pointerType === 'pen') {
+      this.lastPenAt = performance.now();
+      // S펜·애플펜슬을 처음 쓰면 손가락은 자동으로 넘기기 전용으로 (한 번만, 이후엔 설정대로)
+      if (!this.penOnly && !localStorage.getItem('penAutoSet')) { localStorage.setItem('penAutoSet', '1'); this.setPenOnly(true); toast('펜이 감지되어 손가락은 페이지 넘기기로 바꿨습니다 (펜으로만 쓰기)'); }
+    }
+    if (e.pointerType === 'touch') {
+      e.preventDefault();
+      if (this.cur && this.cur.pt === 'pen') return;                       // 펜으로 쓰는 중 닿은 손바닥 무시
+      if (this.penOnly && performance.now() - (this.lastPenAt || 0) < 400) return;   // 펜 직후 손바닥
+      this.touches.set(e.pointerId, { y: e.clientY });
+      try { this.paper.setPointerCapture(e.pointerId); } catch { }
+      if (this.penOnly || this.touches.size >= 2) {
+        if (this.cur && this.cur.pt === 'touch') this.cancelStroke();
+        this.startScroll(); return;
+      }
+    }
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
-    this.paper.setPointerCapture(e.pointerId);
+    try { this.paper.setPointerCapture(e.pointerId); } catch { }
     const tool = e.pointerType === 'pen' && (e.buttons & 32) ? 'eraser' : this.tool; // 펜 뒤쪽 지우개 버튼
     const t = this.ts[tool];
     this.cur = { tool, color: t.c || '#000', width: t.w, points: [this.pos(e)] };
+    Object.defineProperty(this.cur, 'pt', { value: e.pointerType });   // 저장되지 않는 정보: 어떤 입력으로 쓰는지
     this.pid = e.pointerId;
   },
   move(e) {
+    if (e.pointerType === 'pen') this.lastPenAt = performance.now();
+    if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
+      this.touches.get(e.pointerId).y = e.clientY;
+      if (this.scr) { e.preventDefault(); this.moveScroll(); return; }
+    }
     if (!this.cur || e.pointerId !== this.pid) return;
     e.preventDefault();
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
@@ -2066,6 +2155,9 @@ const Ink = {
     if (s.tool === 'highlighter') for (const [i, rec] of this.mounted) { const c = rec.live.getContext('2d'); c.clearRect(0, this.offs[i], PAGE_W, this.pages[i].h); drawStroke(c, s); }
   },
   up(e) {
+    if (e.pointerType === 'touch' && this.touches.delete(e.pointerId)) {
+      if (this.scr) { if (!this.touches.size) this.endScroll(); return; }
+    }
     if (!this.cur || e.pointerId !== this.pid) return;
     const s = this.cur; this.cur = null;
     for (const [i, rec] of this.mounted) {
@@ -2080,7 +2172,16 @@ const Ink = {
   redo() { if (!this.redoStack.length) return; this.strokes.push(this.redoStack.pop()); this.redraw(); this.dirtyInk(); },
   dirtyInk() { this.inkChanged = true; this.inkTouched = true; this.dirtyMeta(); },
   dirtyMeta() { this.changed = true; clearTimeout(this._t); this._t = setTimeout(() => this.save(true), 1500); },
-  curInk() { return { v: 2, height: this.height, pages: this.pages, assets: this.assets, strokes: this.strokes }; },
+  curInk() { return { v: 2, height: this.height, pages: this.pages, assets: this.assets, strokes: this.strokes, trashFiles: this.trashFiles }; },
+  // 어느 쪽에서도 쓰지 않게 된 원본(쪽을 지운 사진·PDF)은 목록에서 빼고, Drive 에 올린 것은 휴지통 예약
+  pruneAssets() {
+    const used = new Set(this.pages.filter(p => p.bg).map(p => p.bg.a));
+    for (const [aid, a] of Object.entries(this.assets)) {
+      if (used.has(aid)) continue;
+      delete this.assets[aid]; this.removedAids.add(aid);
+      if (a.fileId && !this.trashFiles.includes(a.fileId)) this.trashFiles.push(a.fileId);
+    }
+  },
   save(silent) {
     clearTimeout(this._t);
     if (!this.changed) return;
@@ -2090,6 +2191,7 @@ const Ink = {
     const empty = !m.title && !m.text && !this.strokes.length && !hasBg;
     if (empty && this.memo.isNew) return;   // 아무것도 안 쓴 새 메모는 저장 안 함
     if (this.inkChanged) {                  // 손글씨는 이 메모 낱장만 저장
+      this.pruneAssets();
       const ink = structuredClone(this.curInk());
       InkStore.put(m.id, ink);
       InkStore.makeThumb(m.id, ink).then(() => { if (currentView === 'memos' && !this.open_) renderMemos(); });
@@ -2100,6 +2202,7 @@ const Ink = {
   },
   close(fromBack) {
     this.save(true);
+    if (this.savedOnce || !this.memo.isNew) this.dropAssets([...this.removedAids]);   // 지운 쪽의 원본은 기기에서도 정리
     this.hide(fromBack);
   },
   hide(fromBack) {
@@ -2115,7 +2218,7 @@ const Ink = {
     const touched = this.changed || this.savedOnce;
     if (touched && !confirm('저장하지 않고 나갈까요?\n이번에 쓰거나 고친 내용은 사라집니다.')) return;
     // 이번에 새로 불러온 사진·PDF 는 기기에서 지움
-    this.dropAssets(Object.keys(this.assets).filter(a => !this.origInk.assets[a]));
+    this.dropAssets([...new Set([...Object.keys(this.assets), ...this.removedAids])].filter(a => !this.origInk.assets[a]));
     if (this.savedOnce) {
       const id = this.orig.id;
       if (this.wasNew) removeItem(id);                       // 새 메모였으면 없던 일로
