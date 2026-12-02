@@ -942,13 +942,16 @@ function eventsOn(day) {
   return live('event').filter(e => e.repeat?.freq && !e.seriesOp
     ? occursOn(e.repeat, e.date, day)                       // 아직 캘린더에 안 올라간 반복 일정
     : e.date <= day && (e.endDate || e.date) >= day)
-    .sort((a, b) => (a.allDay ? '' : a.time || '').localeCompare(b.allDay ? '' : b.time || ''));
+    .sort(byTime);
 }
+// 시간순 정렬: 종일 일정 → 시간 있는 일정·할 일(이른 시간부터) → 시간 없는 할 일, 같으면 중요도 높은 것 먼저
+const timeKey = i => i.type === 'event' && (i.allDay || !i.time) ? '' : i.time ? String(i.time).padStart(5, '0') : '99';
+const byTime = (a, b) => timeKey(a).localeCompare(timeKey(b)) || ((b.priority || 0) - (a.priority || 0));
 // 해당 날짜의 할 일 (반복 할 일은 앞으로 돌아올 날짜에도 미리 표시)
 function tasksOn(day) {
   return live('task').filter(t => t.repeat?.freq
     ? t.due === day || (day >= (t.repeatStart || t.due) && occursOn(t.repeat, t.repeatStart || t.due, day))
-    : t.due === day);
+    : t.due === day).sort(byTime);
 }
 // 그 날짜에 완료했는지 (루틴은 날짜별로 기록, 캘린더 일정은 각 날짜(회차)마다 따로)
 const isDoneOn = (t, day) => t.type === 'event' ? !!t.done : t.repeat?.freq ? (t.doneDates || []).includes(day) : !!t.done;
@@ -981,8 +984,8 @@ function renderCalendar() {
     const cls = ['day', d.getMonth() !== m && 'other', d.getDay() === 0 && 'sun', d.getDay() === 6 && 'sat', k === today && 'today', k === selectedDate && 'sel'].filter(Boolean).join(' ');
     // 칸에 다 안 들어가는 항목·긴 제목은 CSS 에서 자동으로 잘림
     html += `<div class="${cls}" data-date="${k}"><span class="num">${d.getDate()}</span>` +
-      eventsOn(k).map(e => `<span class="pill ${e.done ? 'done' : ''}">${esc(e.title)}</span>`).join('') +
-      tasksOn(k).map(t => {
+      [...eventsOn(k), ...tasksOn(k)].sort(byTime).map(t => {
+        if (t.type === 'event') return `<span class="pill ${t.done ? 'done' : ''}">${esc(t.title)}</span>`;
         const real = t.due === k;   // 반복 할 일의 '미리 보기' 날짜는 드래그 불가
         return `<span class="pill task ${isDoneOn(t, k) ? 'done' : ''}" ${real ? `data-tid="${t.id}"` : ''}>${t.dday && real && ddayOf(t) === k ? '🎯' : ''}${esc(t.title)}</span>`;
       }).join('') +
@@ -992,20 +995,20 @@ function renderCalendar() {
   renderDdayStrip();
   renderAgenda();
 }
-// 선택한 날부터 일주일치 목록
+function agendaTask(t, day) {
+  const real = t.due === day;
+  return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}><input type="checkbox" class="tcheck" data-day="${day}" ${isDoneOn(t, day) ? 'checked' : ''} title="완료"><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${isDoneOn(t, day) ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real && ddayOf(t) ? `<span class="dd">${ddayLabel(ddayOf(t))}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
+}
+// 선택한 날부터 일주일치 목록 (일정·할 일을 섞어 시간순)
 function renderAgenda() {
   const days = [...Array(7)].map((_, i) => addDays(selectedDate, i));
   const sd = parseYmd(days[6]);
   $('#agendaTitle').textContent = `${fmtDate(selectedDate)} ~ ${sd.getMonth() + 1}/${sd.getDate()}`;
   const today = ymd(new Date());
   $('#agendaList').innerHTML = days.map(day => {
-    const ev = eventsOn(day), tasks = tasksOn(day), memos = live('memo').filter(mm => mm.date === day);
+    const items = [...eventsOn(day), ...tasksOn(day)].sort(byTime), memos = live('memo').filter(mm => mm.date === day);
     const body =
-      ev.map(e => `<div class="agenda-item ${e.done ? 'done' : ''}" data-event="${e.id}"><input type="checkbox" class="tcheck echeck" ${e.done ? 'checked' : ''} title="완료"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>`).join('') +
-      tasks.map(t => {
-        const real = t.due === day;
-        return `<div class="agenda-item" data-task="${t.id}" ${real ? `data-tid="${t.id}"` : ''}><input type="checkbox" class="tcheck" data-day="${day}" ${isDoneOn(t, day) ? 'checked' : ''} title="완료"><span class="bar task"></span><span class="time">${t.time ? esc(t.time) : t.repeat?.freq ? '루틴' : '할 일'}</span><span style="${isDoneOn(t, day) ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.title)}${t.dday && real && ddayOf(t) ? `<span class="dd">${ddayLabel(ddayOf(t))}</span>` : ''}${t.repeat?.freq ? `<span class="rep">🔁 ${esc(repeatLabel(t.repeat))}</span>` : ''}</span></div>`;
-      }).join('') +
+      items.map(e => e.type === 'event' ? `<div class="agenda-item ${e.done ? 'done' : ''}" data-event="${e.id}"><input type="checkbox" class="tcheck echeck" ${e.done ? 'checked' : ''} title="완료"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>` : agendaTask(e, day)).join('') +
       memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
     const d = parseYmd(day);
     return `<div class="agenda-day"><div class="agenda-date ${day === today ? 'is-today' : ''}" data-date="${day}">${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${day === today ? ' · 오늘' : ''}</div>${body || '<div class="agenda-none">일정 없음</div>'}</div>`;
@@ -1257,17 +1260,17 @@ function renderTaskWeek() {
   const today = ymd(new Date()), days = 7 * (+$('#taskWeeks').value || 1);
   const head = (txt, cls = '', date = '') => `<li class="task-day ${cls}" ${date ? `data-date="${date}"` : ''}>${txt}</li>`;
   let html = '';
-  const overdue = live('task').filter(t => !t.repeat?.freq && !t.done && t.due && t.due < today).sort((a, b) => a.due.localeCompare(b.due));
+  const overdue = live('task').filter(t => !t.repeat?.freq && !t.done && t.due && t.due < today).sort((a, b) => a.due.localeCompare(b.due) || byTime(a, b));
   if (overdue.length) html += head(`⚠️ 밀린 할 일 ${overdue.length}개`, 'over') + overdue.map(t => taskRow(t)).join('');
   for (let i = 0; i < days; i++) {
     const day = addDays(today, i), d = parseYmd(day);
     if (i > 0 && d.getDay() === 1) html += '<li class="task-week"></li>';   // 주가 바뀌는 곳 구분선
     const evs = showEvents ? eventsOn(day) : [];
-    const list = [...evs, ...tasksOn(day)].sort((a, b) => (a.allDay ? '' : a.time || '99').localeCompare(b.allDay ? '' : b.time || '99') || ((b.priority || 0) - (a.priority || 0)));
+    const list = [...evs, ...tasksOn(day)].sort(byTime);
     html += head(`${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${i === 0 ? ' · 오늘' : i === 1 ? ' · 내일' : ''}`, i === 0 ? 'today' : '', day) +
       (list.length ? list.map(t => t.type === 'event' ? eventRow(t, day) : taskRow(t, day)).join('') : `<li class="task-none" data-date="${day}">${showEvents ? '할 일·일정 없음' : '할 일 없음'}</li>`);
   }
-  const noDate = live('task').filter(t => !t.due && !t.repeat?.freq && !t.done);
+  const noDate = live('task').filter(t => !t.due && !t.repeat?.freq && !t.done).sort(byTime);
   if (noDate.length) html += head(`📌 날짜 없는 할 일 ${noDate.length}개`) + noDate.map(t => taskRow(t)).join('');
   $('#taskList').innerHTML = html;
 }
@@ -1278,7 +1281,7 @@ function renderTasks() {
   if (taskFilter === 'active') list = list.filter(t => !t.done || t.lastDone === today);   // 오늘 완료한 건 남겨 둠
   if (taskFilter === 'done') list = list.filter(t => t.done);
   if (taskFilter === 'routine') list = list.filter(t => t.repeat?.freq);
-  list.sort((a, b) => (a.done - b.done) || ((a.due || '9999') .localeCompare(b.due || '9999')) || (b.priority - a.priority) || (b.updatedAt - a.updatedAt));
+  list.sort((a, b) => (a.done - b.done) || ((a.due || '9999').localeCompare(b.due || '9999')) || byTime(a, b) || (b.updatedAt - a.updatedAt));
   $('#taskList').innerHTML = list.length ? list.map(t => taskRow(t)).join('') : `<div class="empty">${taskFilter === 'done' ? '완료한 할 일이 없습니다' : '할 일이 없습니다 🎉'}</div>`;
 }
 $('#taskList').addEventListener('click', e => {
