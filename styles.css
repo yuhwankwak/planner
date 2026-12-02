@@ -177,6 +177,10 @@ main { padding: 0 16px calc(var(--nav-h) + 24px + env(safe-area-inset-bottom)); 
   --line-gap: 40px; /* JS가 화면 폭에 맞춰 조정 */
 }
 .paper.pen-only { touch-action: pan-y; }
+.paper.erasing { cursor: none; }
+/* 지우개 테두리: 지워지는 범위 (밝은 배경·어두운 배경 모두 보이도록 검정+흰색 이중선) */
+#eraserRing { position: fixed; z-index: 30; display: none; pointer-events: none; border-radius: 50%; transform: translate(-50%, -50%);
+  border: 1.5px solid rgba(17, 24, 39, .8); box-shadow: 0 0 0 1px rgba(255, 255, 255, .9), inset 0 0 0 1px rgba(255, 255, 255, .9); }
 /* 쪽마다 따로: 화면 근처의 쪽만 그림판을 만들어 그림 (메모리 절약) */
 .paper .page { position: relative; width: 100%; }
 .paper .page.blank { background-image: linear-gradient(to bottom, transparent calc(100% - 1px), var(--paper-line) calc(100% - 1px)); background-size: 100% var(--line-gap); }

@@ -1759,17 +1759,20 @@ const Ink = {
   els: [], offs: [], mounted: new Map(),
   init() {
     const P = this.paper = $('#paper');
-    P.addEventListener('pointerdown', e => this.down(e));
-    P.addEventListener('pointermove', e => this.move(e));
-    P.addEventListener('pointerup', e => this.up(e));
-    P.addEventListener('pointercancel', e => this.up(e));
+    // 지우개 테두리: 지우개를 쓸 때 펜 끝(마우스) 위치에 지워지는 범위를 원으로 보여 줌
+    this.ring = document.createElement('div'); this.ring.id = 'eraserRing'; $('#memoEditor').append(this.ring);
+    P.addEventListener('pointerdown', e => { this.updRing(e); this.down(e); });
+    P.addEventListener('pointermove', e => { this.updRing(e); this.move(e); });
+    P.addEventListener('pointerup', e => { this.up(e); if (e.pointerType === 'touch') this.hideRing(); });
+    P.addEventListener('pointercancel', e => { this.up(e); this.hideRing(); });
+    P.addEventListener('pointerleave', () => { if (!this.cur) this.hideRing(); });
     P.addEventListener('contextmenu', e => e.preventDefault());
     // 화면 근처(위아래 한두 쪽)에 들어온 쪽만 그림판을 만들고, 멀어지면 없앰
     this.io = new IntersectionObserver(entries => {
       for (const en of entries) { const i = +en.target.dataset.i; en.isIntersecting ? this.mount(i) : this.unmount(i); }
     }, { root: $('#editorBody'), rootMargin: '120% 0px' });
-    $$('.seg button').forEach(b => b.onclick = () => { this.tool = b.dataset.tool; $$('.seg button').forEach(x => x.classList.toggle('active', x === b)); this.renderColors(); });
-    $('#penWidth').oninput = e => this.width = Number(e.target.value);
+    $$('.seg button').forEach(b => b.onclick = () => { this.tool = b.dataset.tool; $$('.seg button').forEach(x => x.classList.toggle('active', x === b)); this.renderColors(); this.syncEraserUi(); });
+    $('#penWidth').oninput = e => { this.width = Number(e.target.value); if (this.tool === 'eraser') this.previewRing(); };
     $('#undoBtn').onclick = () => this.undo();
     $('#redoBtn').onclick = () => this.redo();
     $('#clearInk').onclick = () => { if (this.strokes.length && confirm('손글씨를 모두 지울까요?\n(불러온 사진·PDF는 그대로 둡니다)')) { this.strokes = []; this.redoStack = []; this.redraw(); this.dirtyInk(); } };
@@ -1831,7 +1834,7 @@ const Ink = {
     $('#memoTitle').value = m.title || ''; $('#memoText').value = m.text || '';
     $('#memoEditor').classList.remove('hidden'); this.open_ = true;
     $('#editorBody').scrollTop = 0;
-    this.buildPages(); this.autoGrow();
+    this.buildPages(); this.autoGrow(); this.syncEraserUi();
   },
   // 메모를 열 때 손글씨 불러오기: 기기에 있으면 바로, 다른 기기에서 고친 최신본이면 Drive 에서 받아 옴.
   // 불러오지 못해 열면 안 되는 경우 false
@@ -1979,6 +1982,25 @@ const Ink = {
   },
   dropAssets(ids) { for (const aid of ids) Assets.del(aid); },
 
+  /* ----- 지우개 테두리 ----- */
+  ringSize() { return baseWidth({ tool: 'eraser', width: this.width }) * this.paper.getBoundingClientRect().width / PAGE_W; },
+  updRing(e) {
+    if (this.penOnly && e.pointerType === 'touch') return;
+    const erasing = this.cur ? this.cur.tool === 'eraser' : (this.tool === 'eraser' || (e.pointerType === 'pen' && (e.buttons & 32)));
+    if (!erasing) return this.hideRing();
+    const d = Math.max(4, this.ringSize()), st = this.ring.style;
+    st.width = st.height = d + 'px'; st.left = e.clientX + 'px'; st.top = e.clientY + 'px'; st.display = 'block';
+  },
+  hideRing() { if (this.ring) this.ring.style.display = 'none'; },
+  // 굵기를 바꿀 때 종이 가운데에 잠깐 크기를 보여 줌
+  previewRing() {
+    const r = this.paper.getBoundingClientRect(), b = $('#editorBody').getBoundingClientRect();
+    const d = Math.max(4, this.ringSize()), st = this.ring.style;
+    st.width = st.height = d + 'px'; st.left = (r.left + r.width / 2) + 'px'; st.top = ((Math.max(r.top, b.top) + Math.min(r.bottom, b.bottom)) / 2) + 'px'; st.display = 'block';
+    clearTimeout(this._rt); this._rt = setTimeout(() => { if (!this.cur) this.hideRing(); }, 900);
+  },
+  syncEraserUi() { this.paper.classList.toggle('erasing', this.tool === 'eraser'); if (this.tool !== 'eraser') this.hideRing(); },
+
   /* ----- 필기 ----- */
   pos(e) {
     const r = this.paper.getBoundingClientRect(), k = PAGE_W / r.width;
@@ -2046,7 +2068,7 @@ const Ink = {
   },
   hide(fromBack) {
     clearTimeout(this._t);
-    this.teardown();
+    this.teardown(); this.hideRing();
     this.open_ = false; $('#memoEditor').classList.add('hidden');
     if (!fromBack && history.state?.memo) history.back();
     render();
