@@ -273,6 +273,42 @@ const DB = {
   async set(k, v) {
     const db = await this.open();
     return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  },
+  async del(k) {
+    const db = await this.open();
+    return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  }
+};
+
+// ---------- 손글씨 낱장 보관 ----------
+// 손글씨(획 데이터)는 메모마다 따로 'ink:<id>' 에, 목록용 작은 미리보기는 'thumb:<id>' 에 보관.
+// 할 일 하나를 고칠 때 모든 메모의 손글씨까지 다시 쓰지 않도록 state 와 분리함.
+const InkStore = {
+  cache: new Map(), thumbs: new Map(),
+  _keep(map, id, v, max) { map.delete(id); map.set(id, v); while (map.size > max) map.delete(map.keys().next().value); },
+  async get(id) {
+    if (this.cache.has(id)) return this.cache.get(id);
+    const v = await DB.get('ink:' + id).catch(() => null);
+    if (v) this._keep(this.cache, id, v, 8);
+    return v || null;
+  },
+  put(id, v) { this._keep(this.cache, id, v, 8); return DB.set('ink:' + id, v).catch(e => console.error(e)); },
+  async del(id) { this.cache.delete(id); this.thumbs.delete(id); await DB.del('ink:' + id).catch(() => { }); await DB.del('thumb:' + id).catch(() => { }); },
+  async thumb(id) {
+    if (this.thumbs.has(id)) return this.thumbs.get(id);
+    const v = await DB.get('thumb:' + id).catch(() => null);
+    if (v) this.thumbs.set(id, v);
+    return v || null;
+  },
+  // 목록 카드용 미리보기(페이지 윗부분 400×300)를 만들어 보관
+  makeThumb(id, strokes) {
+    if (!strokes?.length) { this.thumbs.delete(id); DB.del('thumb:' + id).catch(() => { }); return null; }
+    const c = document.createElement('canvas'); c.width = 400; c.height = 300;
+    const ctx = c.getContext('2d'), k = c.width / PAGE_W;
+    ctx.setTransform(k, 0, 0, k, 0, 0); renderStrokes(ctx, strokes);
+    const url = c.toDataURL('image/png');
+    this.thumbs.set(id, url); DB.set('thumb:' + id, url).catch(() => { });
+    return url;
   }
 };
 
@@ -387,6 +423,9 @@ const Drive = {
     return (await G.req(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', body: fd })).id;
   },
   download(id) { return G.req(`${DRIVE}/files/${id}?alt=media`, {}, 'json'); },
+  rename(id, name) { return G.req(`${DRIVE}/files/${id}?fields=id`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }); },
+  // 휴지통으로 (Drive 휴지통에서 30일 안에 되살릴 수 있음)
+  async trash(id) { try { await G.req(`${DRIVE}/files/${id}?fields=id`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) }); } catch (e) { if (![403, 404].includes(e.status)) throw e; } },
   async exists(id) { try { const f = await G.req(`${DRIVE}/files/${id}?fields=id,trashed`); return !f.trashed; } catch (e) { if (e.status === 404) return false; throw e; } },
   async ensureFolder() {
     if (settings.folderId && await this.exists(settings.folderId)) return settings.folderId;
@@ -399,7 +438,7 @@ const Drive = {
 /* ---------- 스프레드시트 DB (할 일 · 메모) ---------- */
 const COLS = {
   tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday', 'gantt', 'doneDates', 'ddayDate'],
-  memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted']
+  memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted', 'pngFileId']
 };
 const TYPE_OF = { tasks: 'task', memos: 'memo' };
 const TAB_OF = { task: 'tasks', memo: 'memos' };
@@ -425,7 +464,7 @@ const toHm = v => {
 const toJson = (v, fallback) => { if (v === '' || v === null || v === undefined) return fallback; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return undefined; } };
 
 // 시트의 'AI 안내' 탭 내용 (Claude·ChatGPT·제미나이가 시트를 고칠 때 읽는 규칙)
-const GUIDE_TAB = 'AI 안내', GUIDE_VER = 1;
+const GUIDE_TAB = 'AI 안내', GUIDE_VER = 2;
 const GUIDE_ROWS = [
   ['내 플래너 DB — AI·사람이 직접 고칠 때 규칙', ''],
   ['이 시트는 "내 플래너" 앱의 데이터입니다. 앱이 동기화할 때(앱을 열거나 5분마다) 바뀐 내용을 알아서 가져갑니다.', ''],
@@ -437,7 +476,7 @@ const GUIDE_ROWS = [
   ['날짜', 'YYYY-MM-DD (예: 2026-12-05)'],
   ['시간', 'HH:MM 24시간 (예: 09:30, 15:00)'],
   ['참/거짓', 'TRUE 또는 FALSE'],
-  ['건드리지 말 칸', 'id(기존 줄), updatedAt, gcalId, calDirty, inkFileId, inkUpdatedAt, height, 헤더(1행). 칸 순서와 이름을 바꾸지 마세요.'],
+  ['건드리지 말 칸', 'id(기존 줄), updatedAt, gcalId, calDirty, inkFileId, inkUpdatedAt, pngFileId, height, 헤더(1행). 칸 순서와 이름을 바꾸지 마세요.'],
   ['', ''],
   ['tasks (할 일)', ''],
   ['title', '할 일 제목 (필수)'],
@@ -458,6 +497,7 @@ const GUIDE_ROWS = [
   ['', ''],
   ['memos (메모)', ''],
   ['title / text', '메모 제목 / 본문 글. 손글씨는 앱에서만 편집됩니다.'],
+  ['pngFileId', '손글씨를 이미지로 만든 Drive 파일 ID(앱이 관리, 항상 최신). 손글씨 내용을 읽으려면 이 ID의 PNG 이미지를 여세요. "내 플래너" 폴더의 "메모 날짜 제목.png" 파일과 같습니다.'],
   ['date', '메모 날짜(날짜). 비우면 오늘'],
   ['', ''],
   ['일정', '일정(약속 등)은 이 시트가 아니라 Google 캘린더(기본 캘린더)에 직접 등록하면 앱에 보입니다.']
@@ -531,7 +571,7 @@ const Sheet = {
           if (o._added && o.alarm?.mode && o.alarm.mode !== 'off') o.calDirty = true;
         } else {
           o.text = String(o.text ?? ''); o.date = toYmd(o.date) || ymd(new Date());
-          o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; o.inkFileId = String(o.inkFileId ?? '');
+          o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; o.inkFileId = String(o.inkFileId ?? ''); o.pngFileId = String(o.pngFileId ?? '');
         }
         out.push(o);
       }
@@ -555,7 +595,8 @@ const Sheet = {
     const remote = await this.read(id);
     const saved = await DB.get('sheetBase').catch(() => null);
     const base = saved?.sheetId === id ? saved.rows : {};
-    const withInk = (R, L) => R.type === 'memo' ? { ...R, strokes: L?.strokes || [], inkLocalAt: L?.inkLocalAt || 0, inkSyncedAt: L?.inkSyncedAt || 0 } : R;
+    // 기기에만 있는 손글씨 상태(기기에 받아 둔 시각, 손글씨 유무)는 유지
+    const withInk = (R, L) => R.type === 'memo' ? { ...R, inkLocalAt: L?.inkLocalAt || 0, inkSyncedAt: L?.inkSyncedAt || 0, hasInk: L?.hasInk, pngName: L?.pngName || '' } : R;
     const CAL_KEYS = ['title', 'due', 'time', 'alarm', 'done', 'deleted', 'note', 'repeat', 'repeatStart', 'doneDates'];
     const seen = new Set(), tabsWithRows = new Set();
     // 1) 행 병합
@@ -598,20 +639,43 @@ const Sheet = {
       if (L.type === 'task' && L.gcalId) L.calDirty = true;
     }
     migrateTasks();   // 다른 기기에서 온 예전 형식 루틴도 날짜별 완료 기록으로
-    // 2) 손글씨 파일 내려받기/올리기
+    // 2) 손글씨: 이 기기에서 고친 것만 올림 (+ 최신 PNG 1장 덮어쓰기).
+    //    다른 기기에서 고친 손글씨는 여기서 내려받지 않고, 그 메모를 열 때 내려받음.
     const folder = settings.folderId;
     for (const m of Object.values(state.items)) {
-      if (m.type !== 'memo' || m.deleted) continue;
+      if (m.type !== 'memo') continue;
+      if (m.deleted) {                                   // 지운 메모의 손글씨·이미지 파일은 휴지통으로
+        if (m.inkFileId) { await Drive.trash(m.inkFileId); m.inkFileId = ''; }
+        if (m.pngFileId) { await Drive.trash(m.pngFileId); m.pngFileId = ''; }
+        if (!m.localInkCleared) { await InkStore.del(m.id); m.localInkCleared = true; }
+        continue;
+      }
       const localAt = m.inkLocalAt || 0, rowAt = m.inkUpdatedAt || 0;
-      if (localAt < rowAt && m.inkFileId) {
-        try { const ink = await Drive.download(m.inkFileId); m.strokes = ink.strokes || []; m.height = ink.height || m.height; m.inkLocalAt = rowAt; m.inkSyncedAt = rowAt; }
-        catch (e) { if (e.status !== 404) throw e; }
-      } else if (localAt >= rowAt && localAt > (m.inkSyncedAt || 0)) {
-        const blob = new Blob([JSON.stringify({ v: 1, height: m.height, strokes: m.strokes || [] })], { type: 'application/json' });
+      if (localAt < rowAt) continue;                     // 다른 기기 것이 더 최신 → 열 때 받음
+      const inkDirty = localAt > (m.inkSyncedAt || 0);
+      const needPng = !!m.hasInk && !m.pngFileId;        // 예전 메모: 이미지가 아직 없음
+      if (!inkDirty && !needPng) {
+        if (m.pngFileId && m.pngName !== memoPngName(m)) { await Drive.rename(m.pngFileId, memoPngName(m)); m.pngName = memoPngName(m); }
+        continue;
+      }
+      const ink = await InkStore.get(m.id);
+      if (!ink && m.inkFileId) continue;                 // 기기에 손글씨가 없으면(정리됨 등) 올리지 않음
+      const strokes = ink?.strokes || [], height = ink?.height || m.height || PAGE_H;
+      if (inkDirty) {
+        const blob = new Blob([JSON.stringify({ v: 1, height, strokes })], { type: 'application/json' });
         try { m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, m.inkFileId || null); }
         catch (e) { if (e.status !== 404) throw e; m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, null); }
         m.inkUpdatedAt = localAt; m.inkSyncedAt = localAt;
       }
+      if (strokes.length) {                              // 항상 같은 PNG 파일을 덮어씀 (쌓이지 않음)
+        const png = await inkPngBlob(strokes, height, 1), name = memoPngName(m);
+        let reused = !!m.pngFileId;
+        try { m.pngFileId = await Drive.upload(name, folder, png, m.pngFileId || null); }
+        catch (e) { if (e.status !== 404) throw e; m.pngFileId = await Drive.upload(name, folder, png, null); reused = false; }
+        if (reused && m.pngName !== name) await Drive.rename(m.pngFileId, name);   // 제목이 바뀌면 파일 이름도
+        m.pngName = name;
+      } else if (m.pngFileId) { await Drive.trash(m.pngFileId); m.pngFileId = ''; m.pngName = ''; }
+      m.hasInk = strokes.length > 0;
     }
     // 3) 알람 켜진 할 일 → 캘린더 알림 반영
     await Cal.pushTasks();
@@ -1170,6 +1234,17 @@ function toggleTask(t, done, day) {
   }
   upsert({ ...t, done, lastDone: done ? ymd(new Date()) : t.lastDone || '', calDirty: t.calDirty || !!t.gcalId || (!done && t.alarm?.mode && t.alarm.mode !== 'off') });
 }
+// 예전 버전 데이터 옮기기: 메모 안에 함께 들어 있던 손글씨 → 메모별 낱장 보관 (한 번만)
+async function migrateInk() {
+  let n = 0;
+  for (const m of Object.values(state.items)) {
+    if (m.type !== 'memo' || !Array.isArray(m.strokes)) continue;
+    if (m.strokes.length) { await DB.set('ink:' + m.id, { strokes: m.strokes, height: m.height || PAGE_H }); InkStore.makeThumb(m.id, m.strokes); }
+    m.hasInk = m.strokes.length > 0; delete m.strokes; n++;
+  }
+  if (n) await DB.set('state', state);
+  return n;
+}
 // 예전 버전 데이터 옮기기: 루틴을 완료하면 날짜만 넘어가던 방식 → 날짜별 완료 기록(doneDates)
 // 예전에 완료한 회차(lastDone)를 체크된 상태로 살려서 다시 눌러 취소할 수 있게 함
 function migrateTasks() {
@@ -1454,7 +1529,28 @@ function renderMemos() {
       <canvas width="400" height="300"></canvas>
       <div class="meta"><b>${esc(m.title || '제목 없는 메모')}</b>${(m.updatedAt || 0) > (settings.lastSync || 0) ? '<p style="color:var(--warn)">⏳ 동기화 대기</p>' : ''}<p>${esc(m.text || '')}</p><p>${fmtDate(m.date)}</p></div>
     </div>`).join('');
-  list.forEach((m, i) => renderThumb(grid.children[i].querySelector('canvas'), m));
+  list.forEach((m, i) => paintMemoCard(grid.children[i].querySelector('canvas'), m));
+}
+// 다른 기기에서 고친 손글씨를 아직 이 기기에 받지 않았는지
+const inkStale = m => !!m.inkFileId && (m.inkLocalAt || 0) < (m.inkUpdatedAt || 0);
+// 카드 미리보기: 저장해 둔 작은 이미지 사용 (손글씨 전체를 매번 다시 그리지 않음)
+async function paintMemoCard(canvas, m) {
+  let url = await InkStore.thumb(m.id);
+  if (!url && m.hasInk && !inkStale(m)) { const ink = await InkStore.get(m.id); url = InkStore.makeThumb(m.id, ink?.strokes); }
+  if (!canvas.isConnected) return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const note = (t) => { ctx.fillStyle = '#9097a8'; ctx.font = '20px system-ui, sans-serif'; ctx.fillText(t, 16, canvas.height - 18); };
+  if (url) {
+    const img = new Image();
+    img.onload = () => { if (!canvas.isConnected) return; ctx.drawImage(img, 0, 0); if (inkStale(m)) note('↻ 새로 고친 손글씨는 열면 불러옵니다'); };
+    img.src = url; return;
+  }
+  if (m.text) {
+    ctx.fillStyle = '#6b7083'; ctx.font = '22px system-ui, sans-serif';
+    m.text.split('\n').slice(0, 8).forEach((l, i) => ctx.fillText(l.slice(0, 30), 16, 36 + i * 30));
+  }
+  if (inkStale(m)) note('✍️ 손글씨는 열면 불러옵니다');
 }
 $('#memoSearch').addEventListener('input', renderMemos);
 $('#memoGrid').addEventListener('click', e => { const c = e.target.closest('.memo-card'); if (c) Ink.openMemo(state.items[c.dataset.id]); });
@@ -1506,16 +1602,18 @@ function drawStroke(ctx, s) {
   ctx.restore();
 }
 function renderStrokes(ctx, strokes) { for (const s of strokes) if (s.points?.length) drawStroke(ctx, s); }
-function renderThumb(canvas, m) {
-  const ctx = canvas.getContext('2d'); const k = canvas.width / PAGE_W;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.setTransform(k, 0, 0, k, 0, 0);
-  renderStrokes(ctx, m.strokes || []);
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (!(m.strokes || []).length && m.text) {
-    ctx.fillStyle = '#6b7083'; ctx.font = '22px system-ui, sans-serif';
-    m.text.split('\n').slice(0, 9).forEach((l, i) => ctx.fillText(l.slice(0, 30), 16, 36 + i * 30));
-  }
+// 손글씨 → PNG 이미지 (흰 배경). scale 1 = 가로 1000px
+function inkPngBlob(strokes, height, scale = 1) {
+  const off = document.createElement('canvas'); off.width = PAGE_W * scale; off.height = height * scale;
+  const o = off.getContext('2d'); o.setTransform(scale, 0, 0, scale, 0, 0); renderStrokes(o, strokes);
+  const out = document.createElement('canvas'); out.width = off.width; out.height = off.height;
+  const c = out.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height); c.drawImage(off, 0, 0);
+  return new Promise(r => out.toBlob(r, 'image/png'));
+}
+// Drive 에 두는 메모 이미지 이름: "메모 2026-12-02 제목.png"
+function memoPngName(m) {
+  const t = (m.title || '').replace(/[\\/:*?"<>|\r\n]/g, '_').trim().slice(0, 40);
+  return `메모 ${m.date || ''}${t ? ' ' + t : ''}.png`;
 }
 
 const Ink = {
@@ -1565,9 +1663,19 @@ const Ink = {
     $('#colors').innerHTML = list.map(c => `<button data-c="${c}" class="${c === cur ? 'active' : ''}" style="background:${c}" aria-label="색 ${c}"></button>`).join('');
     $$('#colors button').forEach(b => b.onclick = () => { if (this.tool === 'highlighter') this.hlColor = b.dataset.c; else this.color = b.dataset.c; if (this.tool === 'eraser') this.tool = 'pen'; this.renderColors(); });
   },
-  openMemo(m) {
-    if (!m) m = { id: uid(), type: 'memo', title: '', text: '', date: currentView === 'calendar' ? selectedDate : ymd(new Date()), height: PAGE_H, strokes: [], inkFileId: '', inkUpdatedAt: 0, inkLocalAt: 0, inkSyncedAt: 0, isNew: true };
-    this.memo = m; this.strokes = structuredClone(m.strokes || []); this.redoStack = []; this.height = m.height || PAGE_H;
+  async openMemo(m) {
+    if (this.opening || this.open_) return;
+    let ink = null;
+    if (m) {
+      this.opening = true;
+      try { ink = await this.loadInk(m); } finally { this.opening = false; }
+      if (ink === false) return;
+      m = state.items[m.id] || m;
+    } else {
+      m = { id: uid(), type: 'memo', title: '', text: '', date: currentView === 'calendar' ? selectedDate : ymd(new Date()), height: PAGE_H, inkFileId: '', pngFileId: '', inkUpdatedAt: 0, inkLocalAt: 0, inkSyncedAt: 0, hasInk: false, isNew: true };
+    }
+    this.memo = m; this.strokes = structuredClone(ink?.strokes || []); this.redoStack = []; this.height = ink?.height || m.height || PAGE_H;
+    this.origInk = { strokes: structuredClone(this.strokes), height: this.height };
     this.changed = false; this.inkChanged = false;
     // '나가기(저장 안 함)'용: 열 때 상태를 기억
     this.orig = structuredClone(m); this.wasNew = !!m.isNew; this.savedOnce = false; this.inkTouched = false;
@@ -1576,6 +1684,31 @@ const Ink = {
     $('#memoEditor').classList.remove('hidden'); this.open_ = true;
     $('#editorBody').scrollTop = 0;
     this.resize(); this.redraw(); this.autoGrow();
+  },
+  // 메모를 열 때 손글씨 불러오기: 기기에 있으면 바로, 다른 기기에서 고친 최신본이면 Drive 에서 받아 옴.
+  // 불러오지 못해 열면 안 되는 경우 false
+  async loadInk(m) {
+    const local = await InkStore.get(m.id);
+    if (!inkStale(m)) return local;
+    if (!G.valid()) {
+      if (local) { toast('Google 연결이 끊겨 기기에 있던 손글씨로 엽니다'); return local; }
+      toast('손글씨를 불러오려면 Google 연결이 필요합니다'); return false;
+    }
+    toast('손글씨 불러오는 중…');
+    try {
+      const d = await Drive.download(m.inkFileId);
+      const ink = { strokes: d.strokes || [], height: d.height || m.height || PAGE_H };
+      await InkStore.put(m.id, ink); InkStore.makeThumb(m.id, ink.strokes);
+      const cur = state.items[m.id] || m;
+      Object.assign(cur, { inkLocalAt: cur.inkUpdatedAt, inkSyncedAt: cur.inkUpdatedAt, hasInk: ink.strokes.length > 0, height: ink.height });
+      persist({ silent: true, sync: false });
+      return ink;
+    } catch (e) {
+      console.error(e);
+      if (e.status === 404) { const cur = state.items[m.id] || m; cur.inkLocalAt = cur.inkUpdatedAt; persist({ silent: true, sync: false }); return local || { strokes: [], height: m.height || PAGE_H }; }
+      if (local) { toast('최신 손글씨를 받지 못해 기기에 있던 것으로 엽니다'); return local; }
+      toast('손글씨를 불러오지 못했습니다: ' + e.message); return false;
+    }
   },
   autoGrow() { const t = $('#memoText'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 300) + 'px'; },
   resize() {
@@ -1628,10 +1761,14 @@ const Ink = {
     clearTimeout(this._t);
     if (!this.changed) return;
     const m = { ...this.memo, title: $('#memoTitle').value.trim(), text: $('#memoText').value, height: this.height };
-    delete m.isNew;
-    if (this.inkChanged) { m.strokes = structuredClone(this.strokes); m.inkLocalAt = m.inkUpdatedAt = Date.now(); }
-    const empty = !m.title && !m.text && !m.strokes.length;
+    delete m.isNew; delete m.strokes;
+    const empty = !m.title && !m.text && !this.strokes.length;
     if (empty && this.memo.isNew) return;   // 아무것도 안 쓴 새 메모는 저장 안 함
+    if (this.inkChanged) {                  // 손글씨는 이 메모 낱장만 저장
+      InkStore.put(m.id, { strokes: structuredClone(this.strokes), height: this.height });
+      InkStore.makeThumb(m.id, this.strokes);
+      m.hasInk = this.strokes.length > 0; m.inkLocalAt = m.inkUpdatedAt = Date.now();
+    }
     this.memo = m; this.changed = false; this.inkChanged = false; this.savedOnce = true;
     upsert(m, { silent });
   },
@@ -1655,7 +1792,10 @@ const Ink = {
       if (this.wasNew) removeItem(id);                       // 새 메모였으면 없던 일로
       else {
         const o = { ...structuredClone(this.orig), updatedAt: Date.now() };
-        if (this.inkTouched) o.inkLocalAt = o.inkUpdatedAt = Date.now();   // 원래 손글씨로 다시 동기화
+        if (this.inkTouched) {                                // 원래 손글씨로 되돌리고 다시 동기화
+          InkStore.put(id, structuredClone(this.origInk)); InkStore.makeThumb(id, this.origInk.strokes);
+          o.inkLocalAt = o.inkUpdatedAt = Date.now(); o.hasInk = this.origInk.strokes.length > 0;
+        }
         state.items[id] = o; persist();
       }
     }
@@ -1663,13 +1803,7 @@ const Ink = {
     this.hide();
     if (touched) toast('저장하지 않고 나왔습니다');
   },
-  pngBlob() {
-    const off = document.createElement('canvas'); off.width = PAGE_W * RES; off.height = this.height * RES;
-    const o = off.getContext('2d'); o.setTransform(RES, 0, 0, RES, 0, 0); renderStrokes(o, this.strokes);
-    const out = document.createElement('canvas'); out.width = off.width; out.height = off.height;
-    const c = out.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height); c.drawImage(off, 0, 0);
-    return new Promise(r => out.toBlob(r, 'image/png'));
-  },
+  pngBlob() { return inkPngBlob(this.strokes, this.height, RES); },
   async savePng() {
     const blob = await this.pngBlob();
     const name = `${($('#memoTitle').value.trim() || '메모').replace(/[\\/:*?"<>|]/g, '_')}-${ymd(new Date())}.png`;
@@ -1706,9 +1840,11 @@ $('#logoutBtn').onclick = () => { G.logout(); renderSettingsInfo(); toast('로�
 $('#syncNowBtn').onclick = loginAndSync;
 $('#syncBtn').onclick = () => { if (!settings.clientId) { showView('settings'); toast('클라이언트 ID를 먼저 설정하세요'); } else loginAndSync(); };
 $('#autoSyncChk').onchange = e => { settings.autoSync = e.target.checked; saveSettings(); };
-$('#exportBtn').onclick = () => {
+$('#exportBtn').onclick = async () => {
+  const inks = {};   // 손글씨는 메모별로 따로 보관 중이라 모아서 함께 내보냄
+  for (const m of Object.values(state.items)) if (m.type === 'memo' && !m.deleted) { const ink = await InkStore.get(m.id); if (ink) inks[m.id] = ink; }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(state)], { type: 'application/json' }));
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ ...state, inks })], { type: 'application/json' }));
   a.download = `planner-backup-${ymd(new Date())}.json`; a.click();
 };
 $('#importFile').onchange = async e => {
@@ -1716,7 +1852,15 @@ $('#importFile').onchange = async e => {
   try {
     const data = JSON.parse(await f.text());
     if (!data.items) throw new Error('형식이 올바르지 않습니다');
-    for (const [id, it] of Object.entries(data.items)) if (!state.items[id] || (it.updatedAt || 0) > (state.items[id].updatedAt || 0)) state.items[id] = it;
+    for (const [id, it] of Object.entries(data.items)) {
+      if (state.items[id] && (it.updatedAt || 0) <= (state.items[id].updatedAt || 0)) continue;
+      if (it.type === 'memo') {   // 새 백업(inks)과 예전 백업(메모 안의 strokes) 모두 지원
+        const ink = data.inks?.[id] || (Array.isArray(it.strokes) ? { strokes: it.strokes, height: it.height || PAGE_H } : null);
+        delete it.strokes;
+        if (ink) { await InkStore.put(id, ink); InkStore.makeThumb(id, ink.strokes); it.hasInk = ink.strokes.length > 0; it.inkLocalAt = Math.max(it.inkLocalAt || 0, it.inkUpdatedAt || 0); }
+      }
+      state.items[id] = it;
+    }
     persist(); toast('가져오기 완료');
   } catch (err) { toast('가져오기 실패: ' + err.message); }
   e.target.value = '';
@@ -1740,7 +1884,7 @@ window.addEventListener('online', () => G.valid() && syncAll());
   render(); renderSettingsInfo();   // 화면 먼저 그리고
   try {                              // 저장된 데이터 불러와서 다시 그림
     const s = await Promise.race([DB.get('state'), new Promise((_, rej) => setTimeout(() => rej(new Error('IndexedDB 응답 없음')), 5000))]);
-    if (s?.items) { for (const [id, it] of Object.entries(state.items)) if (!s.items[id]) s.items[id] = it; state = s; migrateTasks(); render(); }
+    if (s?.items) { for (const [id, it] of Object.entries(state.items)) if (!s.items[id]) s.items[id] = it; state = s; await migrateInk(); migrateTasks(); render(); }
     dbReady = true;
   } catch (e) { console.error(e); toast('기기 저장소를 열지 못했습니다: ' + e.message); }
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
