@@ -153,6 +153,8 @@
     <button id="memoExit" class="ghost" title="저장하지 않고 나가기">✕ 나가기</button>
     <button id="memoBack" class="primary" title="저장하고 닫기">✓ 저장</button>
     <input id="memoTitle" placeholder="제목" autocomplete="off">
+    <button id="memoImportBtn" class="ghost" title="사진·이미지·PDF를 불러와 그 위에 필기">📎</button>
+    <input type="file" id="memoImport" accept="image/*,application/pdf,.pdf" multiple hidden>
     <button id="memoPng" class="ghost" title="PNG 이미지로 저장">🖼️</button>
     <button id="memoDelete" class="ghost danger" title="삭제">🗑️</button>
   </div>
@@ -166,15 +168,12 @@
     <input type="range" id="penWidth" min="1" max="12" value="3" title="굵기">
     <button id="undoBtn" class="icon" title="실행 취소">↶</button>
     <button id="redoBtn" class="icon" title="다시 실행">↷</button>
-    <button id="clearInk" class="ghost" title="손글씨 전체 지우기">전체 지우기</button>
+    <button id="clearInk" class="ghost" title="손글씨 전체 지우기 (불러온 사진·PDF는 그대로)">전체 지우기</button>
     <label class="check small" title="켜면 손가락은 스크롤, 펜(S펜·애플펜슬)으로만 필기"><input type="checkbox" id="penOnly"> 펜으로만 쓰기</label>
   </div>
   <div class="editor-body" id="editorBody">
     <textarea id="memoText" placeholder="텍스트 메모 (선택)" rows="2"></textarea>
-    <div class="paper" id="paper">
-      <canvas id="inkBase"></canvas>
-      <canvas id="inkLive"></canvas>
-    </div>
+    <div class="paper" id="paper"></div>
     <button id="addPage" class="ghost wide">+ 페이지 늘리기</button>
   </div>
 </div>
@@ -263,6 +262,6 @@
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=21"></script>
+<script src="app.js?v=22"></script>
 </body>
 </html>

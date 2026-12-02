@@ -300,13 +300,17 @@ const InkStore = {
     if (v) this.thumbs.set(id, v);
     return v || null;
   },
-  // 목록 카드용 미리보기(페이지 윗부분 400×300)를 만들어 보관
-  makeThumb(id, strokes) {
-    if (!strokes?.length) { this.thumbs.delete(id); DB.del('thumb:' + id).catch(() => { }); return null; }
+  // 목록 카드용 미리보기(첫 쪽 윗부분 400×300)를 만들어 보관. 사진·PDF 배경도 함께
+  async makeThumb(id, ink) {
+    ink = normInk(ink);
+    const bg = !!ink.pages[0].bg;
+    if (!ink.strokes.length && !inkHasBg(ink)) { this.thumbs.delete(id); DB.del('thumb:' + id).catch(() => { }); return null; }
+    const { canvas } = await composeInk(ink, { scale: 0.4, maxH: 1, white: bg });
     const c = document.createElement('canvas'); c.width = 400; c.height = 300;
-    const ctx = c.getContext('2d'), k = c.width / PAGE_W;
-    ctx.setTransform(k, 0, 0, k, 0, 0); renderStrokes(ctx, strokes);
-    const url = c.toDataURL('image/png');
+    const ctx = c.getContext('2d');
+    if (bg) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 400, 300); }
+    ctx.drawImage(canvas, 0, 0); canvas.width = canvas.height = 0;
+    const url = bg ? c.toDataURL('image/jpeg', 0.8) : c.toDataURL('image/png');
     this.thumbs.set(id, url); DB.set('thumb:' + id, url).catch(() => { });
     return url;
   }
@@ -395,7 +399,7 @@ const G = {
     if (r.status === 401) { this.token = null; localStorage.removeItem('gtoken'); throw new AuthError('로그인 만료'); }
     if (!r.ok) { const e = new Error(`Google API ${r.status}: ${(await r.text()).slice(0, 300)}`); e.status = r.status; throw e; }
     if (r.status === 204 || as === 'none') return null;
-    return as === 'text' ? r.text() : r.json();
+    return as === 'text' ? r.text() : as === 'blob' ? r.blob() : r.json();
   }
 };
 G.load();
@@ -464,7 +468,7 @@ const toHm = v => {
 const toJson = (v, fallback) => { if (v === '' || v === null || v === undefined) return fallback; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return undefined; } };
 
 // 시트의 'AI 안내' 탭 내용 (Claude·ChatGPT·제미나이가 시트를 고칠 때 읽는 규칙)
-const GUIDE_TAB = 'AI 안내', GUIDE_VER = 2;
+const GUIDE_TAB = 'AI 안내', GUIDE_VER = 3;
 const GUIDE_ROWS = [
   ['내 플래너 DB — AI·사람이 직접 고칠 때 규칙', ''],
   ['이 시트는 "내 플래너" 앱의 데이터입니다. 앱이 동기화할 때(앱을 열거나 5분마다) 바뀐 내용을 알아서 가져갑니다.', ''],
@@ -497,7 +501,7 @@ const GUIDE_ROWS = [
   ['', ''],
   ['memos (메모)', ''],
   ['title / text', '메모 제목 / 본문 글. 손글씨는 앱에서만 편집됩니다.'],
-  ['pngFileId', '손글씨를 이미지로 만든 Drive 파일 ID(앱이 관리, 항상 최신). 손글씨 내용을 읽으려면 이 ID의 PNG 이미지를 여세요. "내 플래너" 폴더의 "메모 날짜 제목.png" 파일과 같습니다.'],
+  ['pngFileId', '손글씨를 이미지로 만든 Drive 파일 ID(앱이 관리, 항상 최신). 손글씨 내용을 읽으려면 이 ID의 PNG 이미지를 여세요. "내 플래너" 폴더의 "메모 날짜 제목.png" 파일과 같습니다. 불러온 사진·PDF 위에 쓴 필기도 함께 들어 있고, 아주 긴 메모는 앞 약 10쪽까지만 들어갑니다. 불러온 원본은 "메모첨부 …" 파일입니다.'],
   ['date', '메모 날짜(날짜). 비우면 오늘'],
   ['', ''],
   ['일정', '일정(약속 등)은 이 시트가 아니라 Google 캘린더(기본 캘린더)에 직접 등록하면 앱에 보입니다.']
@@ -639,15 +643,21 @@ const Sheet = {
       if (L.type === 'task' && L.gcalId) L.calDirty = true;
     }
     migrateTasks();   // 다른 기기에서 온 예전 형식 루틴도 날짜별 완료 기록으로
-    // 2) 손글씨: 이 기기에서 고친 것만 올림 (+ 최신 PNG 1장 덮어쓰기).
+    // 2) 손글씨: 이 기기에서 고친 것만 올림 (+ 불러온 사진·PDF 원본, 최신 PNG 1장 덮어쓰기).
     //    다른 기기에서 고친 손글씨는 여기서 내려받지 않고, 그 메모를 열 때 내려받음.
     const folder = settings.folderId;
     for (const m of Object.values(state.items)) {
       if (m.type !== 'memo') continue;
-      if (m.deleted) {                                   // 지운 메모의 손글씨·이미지 파일은 휴지통으로
-        if (m.inkFileId) { await Drive.trash(m.inkFileId); m.inkFileId = ''; }
-        if (m.pngFileId) { await Drive.trash(m.pngFileId); m.pngFileId = ''; }
-        if (!m.localInkCleared) { await InkStore.del(m.id); m.localInkCleared = true; }
+      if (m.deleted) {                                   // 지운 메모의 손글씨·이미지·불러온 원본은 Drive 휴지통으로
+        if (!m.filesCleared) {
+          let ink = await InkStore.get(m.id);
+          if (!ink && m.inkFileId) { try { ink = await Drive.download(m.inkFileId); } catch (e) { if (e.status !== 404) throw e; } }
+          for (const [aid, a] of Object.entries(ink?.assets || {})) { if (a.fileId) await Drive.trash(a.fileId); await Assets.del(aid); }
+          if (m.inkFileId) await Drive.trash(m.inkFileId);
+          if (m.pngFileId) await Drive.trash(m.pngFileId);
+          await InkStore.del(m.id);
+          m.inkFileId = ''; m.pngFileId = ''; m.filesCleared = true;
+        }
         continue;
       }
       const localAt = m.inkLocalAt || 0, rowAt = m.inkUpdatedAt || 0;
@@ -658,24 +668,32 @@ const Sheet = {
         if (m.pngFileId && m.pngName !== memoPngName(m)) { await Drive.rename(m.pngFileId, memoPngName(m)); m.pngName = memoPngName(m); }
         continue;
       }
-      const ink = await InkStore.get(m.id);
-      if (!ink && m.inkFileId) continue;                 // 기기에 손글씨가 없으면(정리됨 등) 올리지 않음
-      const strokes = ink?.strokes || [], height = ink?.height || m.height || PAGE_H;
+      const stored = await InkStore.get(m.id);
+      if (!stored && m.inkFileId) continue;              // 기기에 손글씨가 없으면(정리됨 등) 올리지 않음
+      const ink = normInk(stored, m.height);
       if (inkDirty) {
-        const blob = new Blob([JSON.stringify({ v: 1, height, strokes })], { type: 'application/json' });
+        // 불러온 사진·PDF 원본: 아직 안 올린 것만 한 번 올림 (바뀌지 않으므로 다시 올릴 일 없음)
+        let added = false;
+        for (const [aid, a] of Object.entries(ink.assets)) {
+          if (a.fileId) continue;
+          const blob = await Assets.get(aid); if (!blob) continue;
+          a.fileId = await Drive.upload(`메모첨부 ${m.date || ''} ${fileSafe(a.name)}`.trim(), folder, blob, null); added = true;
+        }
+        if (added) await InkStore.put(m.id, ink);
+        const blob = new Blob([JSON.stringify(ink)], { type: 'application/json' });
         try { m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, m.inkFileId || null); }
         catch (e) { if (e.status !== 404) throw e; m.inkFileId = await Drive.upload(`ink-${m.id}.json`, folder, blob, null); }
         m.inkUpdatedAt = localAt; m.inkSyncedAt = localAt;
       }
-      if (strokes.length) {                              // 항상 같은 PNG 파일을 덮어씀 (쌓이지 않음)
-        const png = await inkPngBlob(strokes, height, 1), name = memoPngName(m);
+      if (ink.strokes.length || inkHasBg(ink)) {         // 항상 같은 PNG 파일을 덮어씀 (쌓이지 않음)
+        const png = await inkPngBlob(ink, 1), name = memoPngName(m);
         let reused = !!m.pngFileId;
         try { m.pngFileId = await Drive.upload(name, folder, png, m.pngFileId || null); }
         catch (e) { if (e.status !== 404) throw e; m.pngFileId = await Drive.upload(name, folder, png, null); reused = false; }
         if (reused && m.pngName !== name) await Drive.rename(m.pngFileId, name);   // 제목이 바뀌면 파일 이름도
         m.pngName = name;
       } else if (m.pngFileId) { await Drive.trash(m.pngFileId); m.pngFileId = ''; m.pngName = ''; }
-      m.hasInk = strokes.length > 0;
+      m.hasInk = ink.strokes.length > 0 || inkHasBg(ink);
     }
     // 3) 알람 켜진 할 일 → 캘린더 알림 반영
     await Cal.pushTasks();
@@ -1239,7 +1257,7 @@ async function migrateInk() {
   let n = 0;
   for (const m of Object.values(state.items)) {
     if (m.type !== 'memo' || !Array.isArray(m.strokes)) continue;
-    if (m.strokes.length) { await DB.set('ink:' + m.id, { strokes: m.strokes, height: m.height || PAGE_H }); InkStore.makeThumb(m.id, m.strokes); }
+    if (m.strokes.length) { const ink = { strokes: m.strokes, height: m.height || PAGE_H }; await DB.set('ink:' + m.id, ink); await InkStore.makeThumb(m.id, ink).catch(() => { }); }
     m.hasInk = m.strokes.length > 0; delete m.strokes; n++;
   }
   if (n) await DB.set('state', state);
@@ -1536,7 +1554,7 @@ const inkStale = m => !!m.inkFileId && (m.inkLocalAt || 0) < (m.inkUpdatedAt || 
 // 카드 미리보기: 저장해 둔 작은 이미지 사용 (손글씨 전체를 매번 다시 그리지 않음)
 async function paintMemoCard(canvas, m) {
   let url = await InkStore.thumb(m.id);
-  if (!url && m.hasInk && !inkStale(m)) { const ink = await InkStore.get(m.id); url = InkStore.makeThumb(m.id, ink?.strokes); }
+  if (!url && m.hasInk && !inkStale(m)) { const ink = await InkStore.get(m.id); if (ink) url = await InkStore.makeThumb(m.id, ink).catch(() => null); }
   if (!canvas.isConnected) return;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1562,6 +1580,9 @@ $('#newMemoBtn').onclick = () => Ink.openMemo(null);
 const PAGE_W = 1000, PAGE_H = 1400, RES = 2;
 const COLORS = ['#111827', '#2563eb', '#dc2626', '#16a34a', '#9333ea', '#f59e0b'];
 const HL_COLORS = ['#fde047', '#86efac', '#93c5fd', '#f9a8d4'];
+const SLICE_H = PAGE_H * 2;      // 아주 긴 이미지(긴 스크린샷)는 이 높이씩 나눠 여러 쪽으로
+const IMG_MAX_W = 1600;          // 불러온 사진은 가로 이 픽셀로 줄여 저장
+const PNG_MAX_H = PAGE_H * 10;   // Drive 자동 PNG 는 앞쪽 약 10쪽까지
 
 function strokeStyle(ctx, s) {
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
@@ -1601,55 +1622,177 @@ function drawStroke(ctx, s) {
   }
   ctx.restore();
 }
-function renderStrokes(ctx, strokes) { for (const s of strokes) if (s.points?.length) drawStroke(ctx, s); }
+// 획이 차지하는 세로 범위 (쪽마다 그릴 때 관계없는 획은 건너뜀)
+const _yr = new WeakMap();
+function strokeYRange(s) {
+  let r = _yr.get(s);
+  if (!r) {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of s.points) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }
+    const m = baseWidth(s) * 2 + 2; r = [lo - m, hi + m]; _yr.set(s, r);
+  }
+  return r;
+}
+function renderStrokes(ctx, strokes, y0 = -Infinity, y1 = Infinity) {
+  for (const s of strokes) {
+    if (!s.points?.length) continue;
+    const [lo, hi] = strokeYRange(s);
+    if (hi < y0 || lo > y1) continue;
+    drawStroke(ctx, s);
+  }
+}
+
+/* ---------- 손글씨 데이터: 쪽(pages) + 불러온 배경(assets) + 획(strokes) ----------
+   { v: 2, height, pages: [{ h, bg?: { a: 배경id, p?: PDF쪽번호 } }], assets: { 배경id: { type, name, fileId? } }, strokes } */
+function normInk(ink, fallbackH) {
+  const o = { v: 2, strokes: ink?.strokes || [], assets: ink?.assets || {}, pages: ink?.pages };
+  if (!o.pages?.length) {
+    const n = Math.max(1, Math.round((ink?.height || fallbackH || PAGE_H) / PAGE_H));
+    o.pages = Array.from({ length: n }, () => ({ h: PAGE_H }));
+  }
+  o.height = o.pages.reduce((a, p) => a + p.h, 0);
+  return o;
+}
+const inkHasBg = ink => !!ink?.pages?.some(p => p.bg);
+
+// PDF 읽기 도구(pdf.js)는 PDF 를 처음 쓸 때만 불러옴
+let pdfjsP = null;
+function loadPdfjs() {
+  if (!pdfjsP) {
+    pdfjsP = import('./vendor/pdfjs/pdf.min.mjs').then(m => { m.GlobalWorkerOptions.workerSrc = new URL('vendor/pdfjs/pdf.worker.min.mjs', location.href).href; return m; });
+    pdfjsP.catch(() => { pdfjsP = null; });
+  }
+  return pdfjsP;
+}
+async function openPdf(data) {
+  const lib = await loadPdfjs(), base = new URL('vendor/pdfjs/', location.href).href;
+  return lib.getDocument({ data, cMapUrl: base + 'cmaps/', cMapPacked: true, standardFontDataUrl: base + 'standard_fonts/', wasmUrl: base + 'wasm/', iccUrl: base + 'iccs/' }).promise;
+}
+
+// 불러온 사진·PDF 원본: 기기에는 'asset:<id>', Drive 에는 파일 하나씩
+const Assets = {
+  blobs: new Map(), pdfs: new Map(),
+  async put(aid, blob) { InkStore._keep(this.blobs, aid, blob, 30); await DB.set('asset:' + aid, blob); },
+  async get(aid) {
+    if (this.blobs.has(aid)) return this.blobs.get(aid);
+    const b = await DB.get('asset:' + aid).catch(() => null);
+    if (b) InkStore._keep(this.blobs, aid, b, 30);
+    return b || null;
+  },
+  async del(aid) {
+    this.blobs.delete(aid);
+    const p = this.pdfs.get(aid); if (p) { this.pdfs.delete(aid); p.then(d => d.destroy()).catch(() => { }); }
+    await DB.del('asset:' + aid).catch(() => { });
+  },
+  pdf(aid) {
+    if (!this.pdfs.has(aid)) {
+      const p = this.get(aid).then(async b => { if (!b) throw new Error('PDF 원본이 기기에 없습니다'); return openPdf(new Uint8Array(await b.arrayBuffer())); });
+      p.catch(() => this.pdfs.delete(aid));
+      this.pdfs.set(aid, p);
+      while (this.pdfs.size > 3) { const [k, v] = this.pdfs.entries().next().value; this.pdfs.delete(k); v.then(d => d.destroy()).catch(() => { }); }
+    }
+    return this.pdfs.get(aid);
+  },
+  // 다른 기기에서 불러온 배경: 기기에 없으면 Drive 에서 받아 옴
+  async ensure(assets) {
+    let n = 0;
+    for (const [aid, a] of Object.entries(assets || {})) {
+      if (!a.fileId || await this.get(aid)) continue;
+      if (!n++) toast('불러온 사진·PDF 받는 중…');
+      try { await this.put(aid, await G.req(`${DRIVE}/files/${a.fileId}?alt=media`, {}, 'blob')); }
+      catch (e) { if (e.status !== 404) throw e; }
+    }
+  }
+};
+
+// 배경 한 쪽을 ctx 의 (0, y) 에 그림. k = 1단위당 픽셀
+async function drawPageBg(ctx, y, page, assets, k) {
+  const a = page.bg && assets[page.bg.a]; if (!a) return false;
+  const W = Math.round(PAGE_W * k), H = Math.round(page.h * k);
+  if (a.type === 'application/pdf') {
+    const doc = await Assets.pdf(page.bg.a), pg = await doc.getPage(page.bg.p || 1);
+    const vp = pg.getViewport({ scale: W / pg.getViewport({ scale: 1 }).width });
+    const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = Math.max(1, Math.round(vp.height));
+    await pg.render({ canvas: tmp, viewport: vp, background: '#ffffff' }).promise;
+    ctx.drawImage(tmp, 0, y, W, H); tmp.width = tmp.height = 0; pg.cleanup();
+  } else {
+    const blob = await Assets.get(page.bg.a); if (!blob) return false;
+    const bmp = await createImageBitmap(blob); ctx.drawImage(bmp, 0, y, W, H); bmp.close();
+  }
+  return true;
+}
+// 배경 + 손글씨를 한 장으로 (PNG·미리보기용). 손글씨는 따로 그려 합쳐야 지우개가 배경을 지우지 않음
+async function composeInk(ink, { scale = 1, maxH = Infinity, white = true } = {}) {
+  ink = normInk(ink);
+  const list = []; let H = 0;
+  for (const p of ink.pages) { if (list.length && H + p.h > maxH) break; list.push([p, H]); H += p.h; }
+  const W = Math.round(PAGE_W * scale), HP = Math.max(1, Math.round(H * scale));
+  const c = document.createElement('canvas'); c.width = W; c.height = HP;
+  const ctx = c.getContext('2d');
+  if (white) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, HP); }
+  for (const [p, y] of list) { try { await drawPageBg(ctx, Math.round(y * scale), p, ink.assets, scale); } catch (e) { console.warn('배경 그리기', e); } }
+  const ic = document.createElement('canvas'); ic.width = W; ic.height = HP;
+  const ictx = ic.getContext('2d'); ictx.setTransform(scale, 0, 0, scale, 0, 0); renderStrokes(ictx, ink.strokes, 0, H);
+  ctx.drawImage(ic, 0, 0); ic.width = ic.height = 0;
+  return { canvas: c, shown: list.length, total: ink.pages.length };
+}
 // 손글씨 → PNG 이미지 (흰 배경). scale 1 = 가로 1000px
-function inkPngBlob(strokes, height, scale = 1) {
-  const off = document.createElement('canvas'); off.width = PAGE_W * scale; off.height = height * scale;
-  const o = off.getContext('2d'); o.setTransform(scale, 0, 0, scale, 0, 0); renderStrokes(o, strokes);
-  const out = document.createElement('canvas'); out.width = off.width; out.height = off.height;
-  const c = out.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height); c.drawImage(off, 0, 0);
-  return new Promise(r => out.toBlob(r, 'image/png'));
+async function inkPngBlob(ink, scale = 1, maxH = PNG_MAX_H) {
+  const { canvas } = await composeInk(ink, { scale, maxH });
+  const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+  canvas.width = canvas.height = 0;
+  return blob;
 }
 // Drive 에 두는 메모 이미지 이름: "메모 2026-12-02 제목.png"
 function memoPngName(m) {
   const t = (m.title || '').replace(/[\\/:*?"<>|\r\n]/g, '_').trim().slice(0, 40);
   return `메모 ${m.date || ''}${t ? ' ' + t : ''}.png`;
 }
+// maxH 안에 들어가는 앞쪽 쪽 수 (첫 쪽은 항상 포함)
+function pagesWithin(pages, maxH) { let H = 0, n = 0; for (const p of pages) { if (n && H + p.h > maxH) break; H += p.h; n++; } return n; }
+const fileSafe = s => String(s || '').replace(/[\\/:*?"<>|\r\n]/g, '_').trim().slice(0, 60);
+const toBlobP = (c, type, q) => new Promise(r => c.toBlob(r, type, q));
 
 const Ink = {
-  open_: false, memo: null, strokes: [], redoStack: [], cur: null, height: PAGE_H,
+  open_: false, memo: null, strokes: [], pages: [], assets: {}, redoStack: [], cur: null, height: PAGE_H,
   tool: 'pen', color: COLORS[0], hlColor: HL_COLORS[0], width: 3, penOnly: localStorage.getItem('penOnly') === '1',
-  base: $('#inkBase'), live: $('#inkLive'),
+  els: [], offs: [], mounted: new Map(),
   init() {
-    this.bctx = this.base.getContext('2d'); this.lctx = this.live.getContext('2d');
-    const L = this.live;
-    L.addEventListener('pointerdown', e => this.down(e));
-    L.addEventListener('pointermove', e => this.move(e));
-    L.addEventListener('pointerup', e => this.up(e));
-    L.addEventListener('pointercancel', e => this.up(e));
-    L.addEventListener('contextmenu', e => e.preventDefault());
+    const P = this.paper = $('#paper');
+    P.addEventListener('pointerdown', e => this.down(e));
+    P.addEventListener('pointermove', e => this.move(e));
+    P.addEventListener('pointerup', e => this.up(e));
+    P.addEventListener('pointercancel', e => this.up(e));
+    P.addEventListener('contextmenu', e => e.preventDefault());
+    // 화면 근처(위아래 한두 쪽)에 들어온 쪽만 그림판을 만들고, 멀어지면 없앰
+    this.io = new IntersectionObserver(entries => {
+      for (const en of entries) { const i = +en.target.dataset.i; en.isIntersecting ? this.mount(i) : this.unmount(i); }
+    }, { root: $('#editorBody'), rootMargin: '120% 0px' });
     $$('.seg button').forEach(b => b.onclick = () => { this.tool = b.dataset.tool; $$('.seg button').forEach(x => x.classList.toggle('active', x === b)); this.renderColors(); });
     $('#penWidth').oninput = e => this.width = Number(e.target.value);
     $('#undoBtn').onclick = () => this.undo();
     $('#redoBtn').onclick = () => this.redo();
-    $('#clearInk').onclick = () => { if (this.strokes.length && confirm('손글씨를 모두 지울까요?')) { this.strokes = []; this.redoStack = []; this.redraw(); this.dirtyInk(); } };
-    $('#penOnly').checked = this.penOnly; L.classList.toggle('pen-only', this.penOnly);
-    $('#penOnly').onchange = e => { this.penOnly = e.target.checked; localStorage.setItem('penOnly', this.penOnly ? '1' : '0'); L.classList.toggle('pen-only', this.penOnly); };
-    $('#addPage').onclick = () => { this.height += PAGE_H; this.resize(); this.redraw(); this.dirtyInk(); };
+    $('#clearInk').onclick = () => { if (this.strokes.length && confirm('손글씨를 모두 지울까요?\n(불러온 사진·PDF는 그대로 둡니다)')) { this.strokes = []; this.redoStack = []; this.redraw(); this.dirtyInk(); } };
+    $('#penOnly').checked = this.penOnly; P.classList.toggle('pen-only', this.penOnly);
+    $('#penOnly').onchange = e => { this.penOnly = e.target.checked; localStorage.setItem('penOnly', this.penOnly ? '1' : '0'); P.classList.toggle('pen-only', this.penOnly); };
+    $('#addPage').onclick = () => { this.addPages([{ h: PAGE_H }]); this.dirtyInk(); };
+    $('#memoImportBtn').onclick = () => $('#memoImport').click();
+    $('#memoImport').onchange = async e => { const files = [...e.target.files]; e.target.value = ''; if (files.length) await this.importFiles(files); };
     // ✓ 저장: 기기에 저장 → 바로 Drive 동기화 (연결이 끊겨 있으면 로그인 창을 띄워 연결부터)
     $('#memoBack').onclick = () => {
+      if (this.busy) return toast('불러오는 중입니다. 잠시만 기다려 주세요');
       this.close();
       if (!settings.clientId) return;
       if (G.valid()) syncAll({ quiet: false });
       else { toast('Google 연결 후 Drive에 올립니다…'); loginAndSync(); }
     };
-    $('#memoExit').onclick = () => this.discard();
+    $('#memoExit').onclick = () => { if (!this.busy) this.discard(); };
     // 핸드폰 '뒤로' 버튼 = 저장하고 닫기
     window.addEventListener('popstate', () => { if (this.open_) this.close(true); });
-    $('#memoDelete').onclick = () => { if (confirm('이 메모를 삭제할까요?')) { const id = this.memo.id; this.open_ = false; $('#memoEditor').classList.add('hidden'); if (state.items[id]) removeItem(id); else render(); } };
+    $('#memoDelete').onclick = () => { if (confirm('이 메모를 삭제할까요?')) { const id = this.memo.id; this.teardown(); this.open_ = false; $('#memoEditor').classList.add('hidden'); if (state.items[id]) removeItem(id); else { this.dropAssets(Object.keys(this.assets)); render(); } } };
     $('#memoPng').onclick = () => this.savePng();
     $('#memoTitle').oninput = $('#memoText').oninput = () => { this.autoGrow(); this.dirtyMeta(); };
-    window.addEventListener('resize', () => this.open_ && this.fitLines());
+    let rt; window.addEventListener('resize', () => { if (!this.open_) return; this.fitLines(); clearTimeout(rt); rt = setTimeout(() => this.remountAll(), 250); });
     document.addEventListener('keydown', e => {
       if (!this.open_) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); }
@@ -1668,14 +1811,19 @@ const Ink = {
     let ink = null;
     if (m) {
       this.opening = true;
-      try { ink = await this.loadInk(m); } finally { this.opening = false; }
+      try {
+        ink = await this.loadInk(m);
+        if (ink && G.valid()) await Assets.ensure(ink.assets).catch(e => { console.error(e); toast('불러온 사진·PDF 일부를 받지 못했습니다'); });
+      } finally { this.opening = false; }
       if (ink === false) return;
       m = state.items[m.id] || m;
     } else {
       m = { id: uid(), type: 'memo', title: '', text: '', date: currentView === 'calendar' ? selectedDate : ymd(new Date()), height: PAGE_H, inkFileId: '', pngFileId: '', inkUpdatedAt: 0, inkLocalAt: 0, inkSyncedAt: 0, hasInk: false, isNew: true };
     }
-    this.memo = m; this.strokes = structuredClone(ink?.strokes || []); this.redoStack = []; this.height = ink?.height || m.height || PAGE_H;
-    this.origInk = { strokes: structuredClone(this.strokes), height: this.height };
+    ink = normInk(ink, m.height);
+    this.memo = m; this.redoStack = [];
+    this.strokes = structuredClone(ink.strokes); this.pages = structuredClone(ink.pages); this.assets = structuredClone(ink.assets);
+    this.origInk = structuredClone({ strokes: ink.strokes, pages: ink.pages, assets: ink.assets });
     this.changed = false; this.inkChanged = false;
     // '나가기(저장 안 함)'용: 열 때 상태를 기억
     this.orig = structuredClone(m); this.wasNew = !!m.isNew; this.savedOnce = false; this.inkTouched = false;
@@ -1683,7 +1831,7 @@ const Ink = {
     $('#memoTitle').value = m.title || ''; $('#memoText').value = m.text || '';
     $('#memoEditor').classList.remove('hidden'); this.open_ = true;
     $('#editorBody').scrollTop = 0;
-    this.resize(); this.redraw(); this.autoGrow();
+    this.buildPages(); this.autoGrow();
   },
   // 메모를 열 때 손글씨 불러오기: 기기에 있으면 바로, 다른 기기에서 고친 최신본이면 Drive 에서 받아 옴.
   // 불러오지 못해 열면 안 되는 경우 false
@@ -1696,30 +1844,144 @@ const Ink = {
     }
     toast('손글씨 불러오는 중…');
     try {
-      const d = await Drive.download(m.inkFileId);
-      const ink = { strokes: d.strokes || [], height: d.height || m.height || PAGE_H };
-      await InkStore.put(m.id, ink); InkStore.makeThumb(m.id, ink.strokes);
+      const ink = normInk(await Drive.download(m.inkFileId), m.height);
+      await InkStore.put(m.id, ink);
       const cur = state.items[m.id] || m;
-      Object.assign(cur, { inkLocalAt: cur.inkUpdatedAt, inkSyncedAt: cur.inkUpdatedAt, hasInk: ink.strokes.length > 0, height: ink.height });
+      Object.assign(cur, { inkLocalAt: cur.inkUpdatedAt, inkSyncedAt: cur.inkUpdatedAt, hasInk: ink.strokes.length > 0 || inkHasBg(ink), height: ink.height });
       persist({ silent: true, sync: false });
+      Assets.ensure(ink.assets).then(() => InkStore.makeThumb(m.id, ink)).catch(() => { });
       return ink;
     } catch (e) {
       console.error(e);
-      if (e.status === 404) { const cur = state.items[m.id] || m; cur.inkLocalAt = cur.inkUpdatedAt; persist({ silent: true, sync: false }); return local || { strokes: [], height: m.height || PAGE_H }; }
+      if (e.status === 404) { const cur = state.items[m.id] || m; cur.inkLocalAt = cur.inkUpdatedAt; persist({ silent: true, sync: false }); return local || null; }
       if (local) { toast('최신 손글씨를 받지 못해 기기에 있던 것으로 엽니다'); return local; }
       toast('손글씨를 불러오지 못했습니다: ' + e.message); return false;
     }
   },
   autoGrow() { const t = $('#memoText'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 300) + 'px'; },
-  resize() {
-    $('#paper').style.aspectRatio = `${PAGE_W} / ${this.height}`;
-    for (const [c, ctx] of [[this.base, this.bctx], [this.live, this.lctx]]) { c.width = PAGE_W * RES; c.height = this.height * RES; ctx.setTransform(RES, 0, 0, RES, 0, 0); }
-    this.fitLines();
+
+  /* ----- 쪽 만들기 / 그림판 붙이고 떼기 ----- */
+  calcOffs() { let y = 0; this.offs = this.pages.map(p => { const o = y; y += p.h; return o; }); this.height = y; },
+  pageEl(i) {
+    const p = this.pages[i], d = document.createElement('div');
+    d.className = 'page ' + (p.bg ? 'has-bg' : 'blank'); d.dataset.i = i;
+    d.style.aspectRatio = `${PAGE_W} / ${p.h}`;
+    if (this.pages.length > 1) d.innerHTML = `<span class="pg-no">${i + 1}</span>`;
+    return d;
   },
-  fitLines() { const w = $('#paper').getBoundingClientRect().width || PAGE_W; $('#paper').style.backgroundSize = `100% ${w * 0.045}px`; },
-  redraw() { this.bctx.clearRect(0, 0, PAGE_W, this.height); renderStrokes(this.bctx, this.strokes); },
+  buildPages() {
+    this.teardown();
+    this.calcOffs();
+    this.els = this.pages.map((_, i) => this.pageEl(i));
+    this.paper.replaceChildren(...this.els);
+    this.fitLines();
+    this.els.forEach(el => this.io.observe(el));
+  },
+  addPages(newPages) {
+    const start = this.pages.length;
+    this.pages.push(...newPages); this.calcOffs();
+    if (start === 1 && this.els[0] && !this.els[0].querySelector('.pg-no')) this.els[0].insertAdjacentHTML('beforeend', '<span class="pg-no">1</span>');
+    for (let i = start; i < this.pages.length; i++) { const el = this.pageEl(i); this.els.push(el); this.paper.append(el); this.io.observe(el); }
+    return start;
+  },
+  teardown() { this.io?.disconnect(); for (const i of [...this.mounted.keys()]) this.unmount(i); this.els = []; },
+  scale() { const w = this.paper.getBoundingClientRect().width || 400; return Math.min(2, Math.max(1, w * (devicePixelRatio || 1) / PAGE_W)); },
+  mount(i) {
+    if (this.mounted.has(i) || !this.els[i]) return;
+    const p = this.pages[i], off = this.offs[i], k = this.scale();
+    const W = Math.round(PAGE_W * k), H = Math.round(p.h * k);
+    const mk = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; };
+    const rec = { k, ink: mk(), live: mk(), bg: null };
+    for (const c of [rec.ink, rec.live]) c.getContext('2d').setTransform(k, 0, 0, k, 0, -off * k);
+    if (p.bg) {
+      rec.bg = mk(); this.els[i].prepend(rec.bg);
+      drawPageBg(rec.bg.getContext('2d'), 0, p, this.assets, k).catch(e => { console.warn('배경', e); });
+    }
+    this.els[i].append(rec.ink, rec.live);
+    this.mounted.set(i, rec);
+    this.drawPageInk(i);
+  },
+  unmount(i) {
+    const rec = this.mounted.get(i); if (!rec) return;
+    for (const c of [rec.bg, rec.ink, rec.live]) if (c) { c.remove(); c.width = c.height = 0; }
+    this.mounted.delete(i);
+  },
+  remountAll() { for (const i of [...this.mounted.keys()]) { this.unmount(i); this.mount(i); } },
+  drawPageInk(i) {
+    const rec = this.mounted.get(i); if (!rec) return;
+    const ctx = rec.ink.getContext('2d'), off = this.offs[i], h = this.pages[i].h;
+    ctx.clearRect(0, off, PAGE_W, h);
+    renderStrokes(ctx, this.strokes, off, off + h);
+  },
+  redraw() { for (const i of this.mounted.keys()) this.drawPageInk(i); },
+  fitLines() { const w = this.paper.getBoundingClientRect().width || PAGE_W; this.paper.style.setProperty('--line-gap', `${w * 0.045}px`); },
+
+  /* ----- 사진·PDF 불러오기 ----- */
+  async importFiles(files) {
+    if (this.busy) return;
+    this.busy = true;
+    // 아무것도 안 쓴 빈 메모면 첫 빈 쪽을 불러온 것으로 바꿈, 아니면 맨 뒤에 이어 붙임
+    const replaceBlank = this.pages.length === 1 && !this.pages[0].bg && !this.strokes.length;
+    const added = [];
+    try {
+      for (const f of files) {
+        const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+        if (isPdf) added.push(...await this.importPdf(f));
+        else if (f.type.startsWith('image/') || /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(f.name)) added.push(...await this.importImage(f));
+        else toast(`'${f.name}'은(는) 불러올 수 없는 형식입니다`);
+      }
+    } catch (e) { console.error(e); toast('불러오기 실패: ' + e.message); }
+    finally { this.busy = false; }
+    if (!added.length) return;
+    let first;
+    if (replaceBlank) { this.pages = added; this.buildPages(); first = 0; }
+    else first = this.addPages(added);
+    this.dirtyInk();
+    requestAnimationFrame(() => this.els[first]?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    toast(`${added.length}쪽을 불러왔습니다`);
+  },
+  async importImage(f) {
+    let bmp;
+    try { bmp = await createImageBitmap(f); }
+    catch { throw new Error(`'${f.name}' 이미지를 읽지 못했습니다 (HEIC는 JPG로 바꿔 주세요)`); }
+    const s = Math.min(1, IMG_MAX_W / bmp.width), W = Math.round(bmp.width * s), Htot = Math.round(bmp.height * s);
+    const sliceW = Math.round(SLICE_H * W / PAGE_W), n = Math.ceil(Htot / sliceW), pages = [];
+    for (let j = 0; j < n; j++) {
+      const sy = j * sliceW, hPx = Math.min(sliceW, Htot - sy);
+      const c = document.createElement('canvas'); c.width = W; c.height = hPx;
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, hPx);
+      ctx.drawImage(bmp, 0, sy / s, bmp.width, hPx / s, 0, 0, W, hPx);
+      const blob = await toBlobP(c, 'image/jpeg', 0.85); c.width = c.height = 0;
+      const aid = uid();
+      this.assets[aid] = { type: 'image/jpeg', name: n > 1 ? `${f.name} (${j + 1}-${n})` : f.name };
+      await Assets.put(aid, blob);
+      pages.push({ h: Math.max(1, Math.round(hPx * PAGE_W / W)), bg: { a: aid } });
+    }
+    bmp.close();
+    return pages;
+  },
+  async importPdf(f) {
+    toast('PDF 여는 중…');
+    const doc = await openPdf(new Uint8Array(await f.arrayBuffer()));
+    const n = doc.numPages;
+    if (n > 200 && !confirm(`${n}쪽짜리 PDF입니다.\n불러오는 데 오래 걸리고 Drive 용량도 많이 씁니다. 계속할까요?`)) { doc.destroy(); return []; }
+    const aid = uid(), pages = [];
+    for (let p = 1; p <= n; p++) {
+      const pg = await doc.getPage(p), vp = pg.getViewport({ scale: 1 });
+      pages.push({ h: Math.max(1, Math.round(PAGE_W * vp.height / vp.width)), bg: { a: aid, p } });
+      pg.cleanup();
+      if (n > 20 && p % 20 === 0) toast(`PDF ${p}/${n}쪽 확인 중…`);
+    }
+    this.assets[aid] = { type: 'application/pdf', name: f.name };
+    await Assets.put(aid, f.slice(0, f.size, 'application/pdf'));
+    Assets.pdfs.set(aid, Promise.resolve(doc));
+    return pages;
+  },
+  dropAssets(ids) { for (const aid of ids) Assets.del(aid); },
+
+  /* ----- 필기 ----- */
   pos(e) {
-    const r = this.live.getBoundingClientRect(), k = PAGE_W / r.width;
+    const r = this.paper.getBoundingClientRect(), k = PAGE_W / r.width;
     const p = e.pointerType === 'mouse' || e.pressure === 0 ? 0.5 : e.pressure;
     return [Math.round((e.clientX - r.left) * k * 10) / 10, Math.round((e.clientY - r.top) * k * 10) / 10, Math.round(p * 100) / 100];
   },
@@ -1727,7 +1989,7 @@ const Ink = {
     if (this.penOnly && e.pointerType === 'touch') return;      // 손바닥/손가락 무시
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
-    this.live.setPointerCapture(e.pointerId);
+    this.paper.setPointerCapture(e.pointerId);
     const tool = e.pointerType === 'pen' && (e.buttons & 32) ? 'eraser' : this.tool; // 펜 뒤쪽 지우개 버튼
     this.cur = { tool, color: tool === 'highlighter' ? this.hlColor : this.color, width: this.width, points: [this.pos(e)] };
     this.pid = e.pointerId;
@@ -1741,15 +2003,18 @@ const Ink = {
       const p = this.pos(ev), last = s.points[s.points.length - 1];
       if (Math.abs(p[0] - last[0]) + Math.abs(p[1] - last[1]) < 0.6) continue;
       s.points.push(p);
-      if (s.tool !== 'highlighter') { this.bctx.save(); strokeStyle(this.bctx, s); drawSeg(this.bctx, s, s.points.length - 1); this.bctx.restore(); }
+      if (s.tool !== 'highlighter') for (const rec of this.mounted.values()) { const c = rec.ink.getContext('2d'); c.save(); strokeStyle(c, s); drawSeg(c, s, s.points.length - 1); c.restore(); }
     }
-    if (s.tool === 'highlighter') { this.lctx.clearRect(0, 0, PAGE_W, this.height); drawStroke(this.lctx, s); }
+    if (s.tool === 'highlighter') for (const [i, rec] of this.mounted) { const c = rec.live.getContext('2d'); c.clearRect(0, this.offs[i], PAGE_W, this.pages[i].h); drawStroke(c, s); }
   },
   up(e) {
     if (!this.cur || e.pointerId !== this.pid) return;
     const s = this.cur; this.cur = null;
-    if (s.tool === 'highlighter') { this.lctx.clearRect(0, 0, PAGE_W, this.height); drawStroke(this.bctx, s); }
-    else { this.bctx.save(); strokeStyle(this.bctx, s); drawTail(this.bctx, s); this.bctx.restore(); }
+    for (const [i, rec] of this.mounted) {
+      const c = rec.ink.getContext('2d');
+      if (s.tool === 'highlighter') { rec.live.getContext('2d').clearRect(0, this.offs[i], PAGE_W, this.pages[i].h); drawStroke(c, s); }
+      else { c.save(); strokeStyle(c, s); drawTail(c, s); c.restore(); }
+    }
     this.strokes.push(s); this.redoStack = [];
     this.dirtyInk();
   },
@@ -1757,17 +2022,20 @@ const Ink = {
   redo() { if (!this.redoStack.length) return; this.strokes.push(this.redoStack.pop()); this.redraw(); this.dirtyInk(); },
   dirtyInk() { this.inkChanged = true; this.inkTouched = true; this.dirtyMeta(); },
   dirtyMeta() { this.changed = true; clearTimeout(this._t); this._t = setTimeout(() => this.save(true), 1500); },
+  curInk() { return { v: 2, height: this.height, pages: this.pages, assets: this.assets, strokes: this.strokes }; },
   save(silent) {
     clearTimeout(this._t);
     if (!this.changed) return;
     const m = { ...this.memo, title: $('#memoTitle').value.trim(), text: $('#memoText').value, height: this.height };
     delete m.isNew; delete m.strokes;
-    const empty = !m.title && !m.text && !this.strokes.length;
+    const hasBg = this.pages.some(p => p.bg);
+    const empty = !m.title && !m.text && !this.strokes.length && !hasBg;
     if (empty && this.memo.isNew) return;   // 아무것도 안 쓴 새 메모는 저장 안 함
     if (this.inkChanged) {                  // 손글씨는 이 메모 낱장만 저장
-      InkStore.put(m.id, { strokes: structuredClone(this.strokes), height: this.height });
-      InkStore.makeThumb(m.id, this.strokes);
-      m.hasInk = this.strokes.length > 0; m.inkLocalAt = m.inkUpdatedAt = Date.now();
+      const ink = structuredClone(this.curInk());
+      InkStore.put(m.id, ink);
+      InkStore.makeThumb(m.id, ink).then(() => { if (currentView === 'memos' && !this.open_) renderMemos(); });
+      m.hasInk = this.strokes.length > 0 || hasBg; m.inkLocalAt = m.inkUpdatedAt = Date.now();
     }
     this.memo = m; this.changed = false; this.inkChanged = false; this.savedOnce = true;
     upsert(m, { silent });
@@ -1778,6 +2046,7 @@ const Ink = {
   },
   hide(fromBack) {
     clearTimeout(this._t);
+    this.teardown();
     this.open_ = false; $('#memoEditor').classList.add('hidden');
     if (!fromBack && history.state?.memo) history.back();
     render();
@@ -1787,14 +2056,17 @@ const Ink = {
     clearTimeout(this._t);
     const touched = this.changed || this.savedOnce;
     if (touched && !confirm('저장하지 않고 나갈까요?\n이번에 쓰거나 고친 내용은 사라집니다.')) return;
+    // 이번에 새로 불러온 사진·PDF 는 기기에서 지움
+    this.dropAssets(Object.keys(this.assets).filter(a => !this.origInk.assets[a]));
     if (this.savedOnce) {
       const id = this.orig.id;
       if (this.wasNew) removeItem(id);                       // 새 메모였으면 없던 일로
       else {
         const o = { ...structuredClone(this.orig), updatedAt: Date.now() };
         if (this.inkTouched) {                                // 원래 손글씨로 되돌리고 다시 동기화
-          InkStore.put(id, structuredClone(this.origInk)); InkStore.makeThumb(id, this.origInk.strokes);
-          o.inkLocalAt = o.inkUpdatedAt = Date.now(); o.hasInk = this.origInk.strokes.length > 0;
+          const ink = normInk(structuredClone(this.origInk));
+          InkStore.put(id, ink); InkStore.makeThumb(id, ink);
+          o.inkLocalAt = o.inkUpdatedAt = Date.now(); o.hasInk = ink.strokes.length > 0 || inkHasBg(ink);
         }
         state.items[id] = o; persist();
       }
@@ -1803,10 +2075,12 @@ const Ink = {
     this.hide();
     if (touched) toast('저장하지 않고 나왔습니다');
   },
-  pngBlob() { return inkPngBlob(this.strokes, this.height, RES); },
   async savePng() {
-    const blob = await this.pngBlob();
+    const ink = this.curInk();
+    const blob = await inkPngBlob(ink, this.height <= PAGE_H * 2 ? RES : 1);
+    const total = this.pages.length, shown = pagesWithin(this.pages, PNG_MAX_H);
     const name = `${($('#memoTitle').value.trim() || '메모').replace(/[\\/:*?"<>|]/g, '_')}-${ymd(new Date())}.png`;
+    if (shown < total) toast(`앞 ${shown}쪽만 이미지로 저장합니다 (전체 ${total}쪽)`);
     if (G.valid()) {
       try { const folder = await Drive.ensureFolder(); await Drive.upload(name, folder, blob, null); toast(`Drive '${FOLDER_NAME}' 폴더에 이미지 저장됨`); return; }
       catch (e) { toast('Drive 저장 실패, 기기에 저장합니다'); }
@@ -1857,7 +2131,7 @@ $('#importFile').onchange = async e => {
       if (it.type === 'memo') {   // 새 백업(inks)과 예전 백업(메모 안의 strokes) 모두 지원
         const ink = data.inks?.[id] || (Array.isArray(it.strokes) ? { strokes: it.strokes, height: it.height || PAGE_H } : null);
         delete it.strokes;
-        if (ink) { await InkStore.put(id, ink); InkStore.makeThumb(id, ink.strokes); it.hasInk = ink.strokes.length > 0; it.inkLocalAt = Math.max(it.inkLocalAt || 0, it.inkUpdatedAt || 0); }
+        if (ink) { await InkStore.put(id, ink); InkStore.makeThumb(id, ink).catch(() => { }); it.hasInk = ink.strokes.length > 0 || inkHasBg(ink); it.inkLocalAt = Math.max(it.inkLocalAt || 0, it.inkUpdatedAt || 0); }
       }
       state.items[id] = it;
     }

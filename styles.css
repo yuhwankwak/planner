@@ -172,14 +172,18 @@ main { padding: 0 16px calc(var(--nav-h) + 24px + env(safe-area-inset-bottom)); 
 .editor-body > * { max-width: 900px; margin-left: auto; margin-right: auto; display: block; }
 #memoText { margin-bottom: 12px; resize: vertical; }
 .paper {
-  position: relative; width: 100%; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.12);
-  background-color: var(--paper);
-  background-image: linear-gradient(to bottom, transparent calc(100% - 1px), var(--paper-line) calc(100% - 1px));
-  background-size: 100% 40px; /* JS가 화면 폭에 맞춰 조정 */
+  position: relative; width: 100%; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.12); overflow: hidden;
+  background-color: var(--paper); touch-action: none; cursor: crosshair;
+  --line-gap: 40px; /* JS가 화면 폭에 맞춰 조정 */
 }
-.paper canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-#inkLive { touch-action: none; cursor: crosshair; }
-#inkLive.pen-only { touch-action: pan-y; }
+.paper.pen-only { touch-action: pan-y; }
+/* 쪽마다 따로: 화면 근처의 쪽만 그림판을 만들어 그림 (메모리 절약) */
+.paper .page { position: relative; width: 100%; }
+.paper .page.blank { background-image: linear-gradient(to bottom, transparent calc(100% - 1px), var(--paper-line) calc(100% - 1px)); background-size: 100% var(--line-gap); }
+.paper .page.has-bg { background: #fff; }
+.paper .page + .page::before { content: ''; position: absolute; left: 0; right: 0; top: 0; border-top: 2px dashed var(--line); z-index: 3; pointer-events: none; }
+.paper .page canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.paper .page .pg-no { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: var(--muted); z-index: 3; pointer-events: none; }
 .wide { width: 100%; justify-content: center; margin-top: 12px; }
 
 /* 다이얼로그 */
