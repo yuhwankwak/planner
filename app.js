@@ -568,7 +568,9 @@ const Sheet = {
         state.items[R.id] = withInk(R, L); continue;
       }
       if (B && cells) {                                // 시트에서 직접 고친 칸만 반영 (이 기기에서 고친 다른 칸은 유지)
-        const changed = COLS[TAB_OF[R.type]].filter(c => c !== 'id' && c !== 'updatedAt' && cells[c] !== B[c]);
+        // 빈칸·FALSE·[] 처럼 표기만 다른 것은 바뀐 것으로 치지 않음 (기기마다 적는 방식이 조금 달라서)
+        const same = (a, b) => { const n = v => { const s = cellStr(v); return s === 'false' || s === '[]' ? '' : s; }; return n(a) === n(b); };
+        const changed = COLS[TAB_OF[R.type]].filter(c => c !== 'id' && c !== 'updatedAt' && cells[c] !== B[c] && !same(R[c], L[c]));
         if (changed.length) {
           const N = { ...L };
           for (const c of changed) N[c] = R[c];
