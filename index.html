@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="styles.css?v=18">
+<link rel="stylesheet" href="styles.css?v=19">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -26,6 +26,7 @@
   <button data-view="tasks"><i>✅</i><span>할 일</span></button>
   <button data-view="gantt"><i>📊</i><span>간트</span></button>
   <button data-view="memos"><i>✏️</i><span>메모</span></button>
+  <button data-view="timer"><i>⏱️</i><span>타이머</span></button>
   <button data-view="settings"><i>⚙️</i><span>설정</span></button>
 </nav>
 
@@ -113,6 +114,50 @@
       <button id="newMemoBtn" class="primary">+ 새 메모</button>
     </div>
     <div id="memoGrid" class="memo-grid"></div>
+  </section>
+
+  <!-- 타이머 (공부·업무 시간 기록) -->
+  <section id="view-timer" class="view">
+    <div class="timer-wrap">
+      <div class="card timer-card" id="timerCard">
+        <div class="tm-modes">
+          <button type="button" data-tmode="stopwatch" class="chip active">⏱️ 스톱워치</button>
+          <button type="button" data-tmode="timer" class="chip">⏳ 타이머</button>
+        </div>
+        <div class="tm-set" id="tmSet">
+          <div class="tm-presets">
+            <button type="button" data-min="15" class="chip">15분</button>
+            <button type="button" data-min="25" class="chip">25분</button>
+            <button type="button" data-min="50" class="chip">50분</button>
+            <button type="button" data-min="90" class="chip">90분</button>
+          </div>
+          <div class="tm-custom">
+            <input type="number" id="tmH" min="0" max="23" value="0" inputmode="numeric"><span>시간</span>
+            <input type="number" id="tmM" min="0" max="59" value="25" inputmode="numeric"><span>분</span>
+          </div>
+        </div>
+        <div class="tm-display" id="tmDisplay">00:00:00</div>
+        <div class="tm-sub muted small" id="tmSub">&nbsp;</div>
+        <div class="tm-ctrl">
+          <button type="button" id="tmReset" class="ghost">↺ 초기화</button>
+          <button type="button" id="tmStart" class="primary tm-big">▶ 시작</button>
+          <button type="button" id="tmSave">💾 기록</button>
+        </div>
+        <input id="tmTitle" placeholder="제목 (예: 영어 단어, 보고서 작성)" autocomplete="off" list="tmTitles">
+        <datalist id="tmTitles"></datalist>
+        <textarea id="tmNote" rows="3" placeholder="내용 (한 일, 메모)"></textarea>
+        <p class="muted small">날짜와 시작·끝 시간은 자동으로 기록됩니다. 앱을 닫아도 측정은 계속됩니다.</p>
+      </div>
+      <div class="card">
+        <div class="tm-head">
+          <h3>기록</h3>
+          <span class="spacer"></span>
+          <button type="button" id="tmAddLog" class="ghost small">+ 직접 추가</button>
+        </div>
+        <div class="tm-stats" id="tmStats"></div>
+        <div id="tmLogs"></div>
+      </div>
+    </div>
   </section>
 
   <!-- 설정 -->
@@ -271,7 +316,29 @@
   </form>
 </dialog>
 
+<!-- 시간 기록 편집 -->
+<dialog id="logDialog">
+  <form method="dialog" id="logForm">
+    <h3 id="logDialogTitle">시간 기록</h3>
+    <input name="title" placeholder="제목" required autocomplete="off" list="tmTitles">
+    <div class="grid2">
+      <label class="field">날짜<input type="date" name="date" required></label>
+      <label class="field">걸린 시간 (분)<input type="number" name="minutes" min="0" step="1" inputmode="numeric"></label>
+      <label class="field">시작<input type="time" name="start"></label>
+      <label class="field">끝<input type="time" name="end"></label>
+    </div>
+    <textarea name="note" placeholder="내용" rows="4"></textarea>
+    <p class="muted small" id="logInfo"></p>
+    <div class="row end">
+      <button type="button" id="logDelete" class="danger">삭제</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>취소</button>
+      <button value="save" class="primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast"></div>
-<script src="app.js?v=27"></script>
+<script src="app.js?v=28"></script>
 </body>
 </html>

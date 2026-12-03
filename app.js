@@ -442,10 +442,12 @@ const Drive = {
 /* ---------- 스프레드시트 DB (할 일 · 메모) ---------- */
 const COLS = {
   tasks: ['id', 'title', 'due', 'done', 'priority', 'note', 'updatedAt', 'deleted', 'repeat', 'repeatStart', 'lastDone', 'time', 'alarm', 'gcalId', 'calDirty', 'start', 'dday', 'gantt', 'doneDates', 'ddayDate'],
-  memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted', 'pngFileId']
+  memos: ['id', 'title', 'text', 'date', 'height', 'inkFileId', 'inkUpdatedAt', 'updatedAt', 'deleted', 'pngFileId'],
+  logs: ['id', 'title', 'note', 'date', 'start', 'end', 'seconds', 'mode', 'updatedAt', 'deleted']
 };
-const TYPE_OF = { tasks: 'task', memos: 'memo' };
-const TAB_OF = { task: 'tasks', memo: 'memos' };
+const TABS = Object.keys(COLS);
+const TYPE_OF = { tasks: 'task', memos: 'memo', logs: 'log' };
+const TAB_OF = { task: 'tasks', memo: 'memos', log: 'logs' };
 
 // 시트 칸 값을 비교용 문자열로 (쓸 때와 읽을 때 같은 모양이 되도록)
 const cellStr = v => v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
@@ -468,7 +470,7 @@ const toHm = v => {
 const toJson = (v, fallback) => { if (v === '' || v === null || v === undefined) return fallback; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return undefined; } };
 
 // 시트의 'AI 안내' 탭 내용 (Claude·ChatGPT·제미나이가 시트를 고칠 때 읽는 규칙)
-const GUIDE_TAB = 'AI 안내', GUIDE_VER = 3;
+const GUIDE_TAB = 'AI 안내', GUIDE_VER = 4;
 const GUIDE_ROWS = [
   ['내 플래너 DB — AI·사람이 직접 고칠 때 규칙', ''],
   ['이 시트는 "내 플래너" 앱의 데이터입니다. 앱이 동기화할 때(앱을 열거나 5분마다) 바뀐 내용을 알아서 가져갑니다.', ''],
@@ -504,6 +506,13 @@ const GUIDE_ROWS = [
   ['pngFileId', '손글씨를 이미지로 만든 Drive 파일 ID(앱이 관리, 항상 최신). 손글씨 내용을 읽으려면 이 ID의 PNG 이미지를 여세요. "내 플래너" 폴더의 "메모 날짜 제목.png" 파일과 같습니다. 불러온 사진·PDF 위에 쓴 필기도 함께 들어 있고, 아주 긴 메모는 앞 약 10쪽까지만 들어갑니다. 불러온 원본은 "메모첨부 …" 파일입니다.'],
   ['date', '메모 날짜(날짜). 비우면 오늘'],
   ['', ''],
+  ['logs (공부·업무 시간 기록)', ''],
+  ['title / note', '무엇을 했는지 제목 / 내용'],
+  ['date', '기록 날짜(날짜)'],
+  ['start / end', '시작·끝 시간(HH:MM)'],
+  ['seconds', '실제로 측정한 시간(초). 예: 3000 = 50분'],
+  ['mode', 'stopwatch(스톱워치) 또는 timer(타이머) 또는 manual(직접 입력)'],
+  ['', ''],
   ['일정', '일정(약속 등)은 이 시트가 아니라 Google 캘린더(기본 캘린더)에 직접 등록하면 앱에 보입니다.']
 ];
 
@@ -524,6 +533,18 @@ const Sheet = {
     }
     settings.sheetId = id; saveSettings(); return id;
   },
+  // 나중에 생긴 탭(logs 등)이 예전 시트에 없으면 추가
+  async ensureTabs(id) {
+    if (settings.tabsSheet === id && settings.tabsVer === TABS.join()) return;
+    const meta = await G.req(`${SHEETS}/${id}?fields=sheets.properties.title`);
+    const have = new Set(meta.sheets.map(x => x.properties.title));
+    const missing = TABS.filter(t => !have.has(t));
+    if (missing.length) await G.req(`${SHEETS}/${id}:batchUpdate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requests: missing.map(title => ({ addSheet: { properties: { title, gridProperties: { frozenRowCount: 1 } } } })) })
+    });
+    settings.tabsSheet = id; settings.tabsVer = TABS.join(); saveSettings();
+  },
   // 'AI 안내' 탭 만들기/갱신 (안내 내용이 바뀌었을 때만)
   async ensureGuide(id) {
     if (settings.guideVer === GUIDE_VER && settings.guideSheet === id) return;
@@ -541,10 +562,10 @@ const Sheet = {
     settings.guideVer = GUIDE_VER; settings.guideSheet = id; saveSettings();
   },
   async read(id) {
-    const r = await G.req(`${SHEETS}/${id}/values:batchGet?ranges=tasks!A1:Z&ranges=memos!A1:Z&valueRenderOption=UNFORMATTED_VALUE`);
+    const r = await G.req(`${SHEETS}/${id}/values:batchGet?${TABS.map(t => `ranges=${t}!A1:Z`).join('&')}&valueRenderOption=UNFORMATTED_VALUE`);
     const out = [];
     r.valueRanges.forEach((vr, i) => {
-      const tab = i === 0 ? 'tasks' : 'memos';
+      const tab = TABS[i];
       const rows = vr.values || []; if (!rows.length) return;
       const head = rows[0].map(h => String(h ?? '').trim());
       for (const row of rows.slice(1)) {
@@ -573,6 +594,10 @@ const Sheet = {
           o.gcalId = String(o.gcalId ?? ''); o.calDirty = toBool(o.calDirty);
           o.dday = toBool(o.dday); o.gantt = toBool(o.gantt);
           if (o._added && o.alarm?.mode && o.alarm.mode !== 'off') o.calDirty = true;
+        } else if (tab === 'logs') {
+          o.note = String(o.note ?? ''); o.date = toYmd(o.date) || ymd(new Date());
+          o.start = toHm(o.start); o.end = toHm(o.end);
+          o.seconds = Math.max(0, Math.round(Number(o.seconds) || 0)); o.mode = String(o.mode || 'manual');
         } else {
           o.text = String(o.text ?? ''); o.date = toYmd(o.date) || ymd(new Date());
           o.height = Number(o.height) || 1400; o.inkUpdatedAt = Number(o.inkUpdatedAt) || 0; o.inkFileId = String(o.inkFileId ?? ''); o.pngFileId = String(o.pngFileId ?? '');
@@ -589,12 +614,13 @@ const Sheet = {
       const rows = items.map(i => { base[i.id] = cellsOf(tab, c => i[c]); return cols.map(c => { const v = i[c]; return v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : v; }); });
       return { range: `${tab}!A1`, values: [cols, ...rows] };
     });
-    await G.req(`${SHEETS}/${id}/values:batchClear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ranges: ['tasks!A1:Z', 'memos!A1:Z'] }) });
+    await G.req(`${SHEETS}/${id}/values:batchClear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ranges: TABS.map(t => `${t}!A1:Z`) }) });
     await G.req(`${SHEETS}/${id}/values:batchUpdate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ valueInputOption: 'RAW', data }) });
     await DB.set('sheetBase', { sheetId: id, rows: base });   // 다음 동기화 때 "시트에서 직접 고친 칸"을 알아보는 기준
   },
   async sync() {
     const id = await this.ensure();
+    await this.ensureTabs(id);
     try { await this.ensureGuide(id); } catch (e) { console.warn('AI 안내 탭', e); }
     const remote = await this.read(id);
     const saved = await DB.get('sheetBase').catch(() => null);
@@ -918,7 +944,7 @@ document.addEventListener('pointerdown', e => {
    화면
    ========================================================= */
 let currentView = 'calendar';
-const TITLES = { calendar: '캘린더', tasks: '할 일', gantt: '간트 차트', memos: '메모', settings: '설정' };
+const TITLES = { calendar: '캘린더', tasks: '할 일', gantt: '간트 차트', memos: '메모', timer: '타이머 · 시간 기록', settings: '설정' };
 function showView(v) {
   currentView = v;
   $$('.nav button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
@@ -931,6 +957,7 @@ function render() {
   else if (currentView === 'tasks') renderTasks();
   else if (currentView === 'memos') renderMemos();
   else if (currentView === 'gantt') renderGantt();
+  else if (currentView === 'timer') renderTimer();
   else renderSettingsInfo();
 }
 
@@ -1007,9 +1034,11 @@ function renderAgenda() {
   const today = ymd(new Date());
   $('#agendaList').innerHTML = days.map(day => {
     const items = [...eventsOn(day), ...tasksOn(day)].sort(byTime), memos = live('memo').filter(mm => mm.date === day);
+    const logs = live('log').filter(l => l.date === day), logSec = logs.reduce((a, l) => a + (l.seconds || 0), 0);
     const body =
       items.map(e => e.type === 'event' ? `<div class="agenda-item ${e.done ? 'done' : ''}" data-event="${e.id}"><input type="checkbox" class="tcheck echeck" ${e.done ? 'checked' : ''} title="완료"><span class="bar"></span><span class="time">${e.allDay ? '종일' : esc(e.time) + (e.endTime ? '<br>~' + esc(e.endTime) : '')}</span><span>${esc(e.title)}${e.recurring || e.repeat?.freq ? ' <span class="rep">🔁</span>' : ''}${e.alarm?.mode === 'custom' ? ' <span class="rep">🔔</span>' : ''}${e.dirty ? ' <small class="muted">(동기화 대기)</small>' : ''}</span></div>` : agendaTask(e, day)).join('') +
-      memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('');
+      memos.map(mm => `<div class="agenda-item" data-memo="${mm.id}"><span class="bar memo"></span><span class="time">메모</span><span>${esc(mm.title || '제목 없는 메모')}</span></div>`).join('') +
+      (logs.length ? `<div class="agenda-item" data-logday="${day}"><span class="bar log"></span><span class="time">⏱️ ${durLabel(logSec)}</span><span class="muted">${esc([...new Set(logs.map(l => l.title))].join(', '))}</span></div>` : '');
     const d = parseYmd(day);
     return `<div class="agenda-day"><div class="agenda-date ${day === today ? 'is-today' : ''}" data-date="${day}">${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})${day === today ? ' · 오늘' : ''}</div>${body || '<div class="agenda-none">일정 없음</div>'}</div>`;
   }).join('');
@@ -1034,6 +1063,7 @@ $('#agendaList').addEventListener('click', e => {
   if (it.dataset.event) openEvent(state.items[it.dataset.event]);
   else if (it.dataset.task) openTask(state.items[it.dataset.task]);
   else if (it.dataset.memo) Ink.openMemo(state.items[it.dataset.memo]);
+  else if (it.dataset.logday) showView('timer');
 });
 let monthPullTimer;
 function moveMonth(delta) {
@@ -2316,6 +2346,201 @@ const Ink = {
 };
 
 /* =========================================================
+   ⏱️ 타이머 — 공부·업무 시간 측정 · 기록
+   기록(log) = { id, type:'log', title, note, date, start:'HH:MM', end:'HH:MM', seconds, mode:'stopwatch'|'timer'|'manual' }
+   측정 중인 상태는 localStorage 에 두어 앱을 닫았다 열어도 이어서 잼
+   ========================================================= */
+const durClock = sec => { sec = Math.max(0, Math.floor(sec)); return `${pad(Math.floor(sec / 3600))}:${pad(Math.floor(sec % 3600 / 60))}:${pad(sec % 60)}`; };
+const durLabel = sec => {
+  sec = Math.max(0, Math.round(sec || 0));
+  if (sec < 60) return `${sec}초`;
+  const m = Math.round(sec / 60), h = Math.floor(m / 60);
+  return h ? `${h}시간${m % 60 ? ` ${m % 60}분` : ''}` : `${m}분`;
+};
+const weekStart = day => { const d = parseYmd(day); return addDays(day, -((d.getDay() + 6) % 7)); };   // 월요일 시작
+
+const Timer = {
+  // acc: 지금까지 잰 시간(ms, 일시정지 전까지) · runAt: 이번에 다시 시작한 시각(0 = 멈춤)
+  // firstAt: 처음 시작한 시각 · lastAt: 마지막으로 멈춘 시각 · target: 타이머 목표(초)
+  st: Object.assign({ mode: 'stopwatch', target: 1500, acc: 0, runAt: 0, firstAt: 0, lastAt: 0, done: false, title: '', note: '' },
+    (() => { try { return JSON.parse(localStorage.getItem('timerState') || '{}'); } catch { return {}; } })()),
+  save() { localStorage.setItem('timerState', JSON.stringify(this.st)); },
+  elapsed() { return this.st.acc + (this.st.runAt ? Date.now() - this.st.runAt : 0); },
+  get running() { return !!this.st.runAt; },
+  get started() { return this.st.acc > 0 || this.running; },
+  init() {
+    $$('[data-tmode]').forEach(b => b.onclick = () => {
+      if (this.started && b.dataset.tmode !== this.st.mode) return toast('초기화한 뒤에 바꿀 수 있습니다');
+      this.st.mode = b.dataset.tmode; this.save(); this.paint();
+    });
+    $$('[data-min]').forEach(b => b.onclick = () => { if (this.started) return; this.setTarget(+b.dataset.min * 60); });
+    $('#tmH').oninput = $('#tmM').oninput = () => {
+      if (this.started) return;
+      const h = Math.max(0, Math.min(23, parseInt($('#tmH').value) || 0)), m = Math.max(0, Math.min(59, parseInt($('#tmM').value) || 0));
+      this.st.target = h * 3600 + m * 60; this.save(); this.paint(false);
+    };
+    $('#tmStart').onclick = () => this.running ? this.pause() : this.start();
+    $('#tmReset').onclick = () => { if (!this.started || confirm('지금까지 잰 시간을 기록하지 않고 초기화할까요?')) this.reset(); };
+    $('#tmSave').onclick = () => this.record();
+    $('#tmTitle').value = this.st.title; $('#tmNote').value = this.st.note;
+    $('#tmTitle').oninput = e => { this.st.title = e.target.value; this.save(); };
+    $('#tmNote').oninput = e => { this.st.note = e.target.value; this.save(); };
+    $('#tmAddLog').onclick = () => openLog(null);
+    $('#tmLogs').addEventListener('click', e => {
+      if (e.target.closest('#tmMore')) { this.limit += 60; renderTimer(); return; }
+      const it = e.target.closest('[data-log]'); if (it) openLog(state.items[it.dataset.log]);
+    });
+    this.limit = 60;
+    this.paint();
+    if (this.running) this.loop();
+  },
+  setTarget(sec) { this.st.target = sec; this.save(); this.paint(); },
+  start() {
+    if (this.st.mode === 'timer' && (this.st.done || this.st.target <= 0)) return toast(this.st.done ? '끝난 타이머는 기록하거나 초기화하세요' : '시간을 정해 주세요');
+    this.unlockSound();
+    const now = Date.now();
+    if (!this.st.firstAt) this.st.firstAt = now;
+    this.st.runAt = now; this.save(); this.paint(); this.loop();
+  },
+  pause() {
+    if (!this.running) return;
+    this.st.acc = this.elapsed(); this.st.runAt = 0; this.st.lastAt = Date.now(); this.save(); this.paint();
+  },
+  reset() {
+    Object.assign(this.st, { acc: 0, runAt: 0, firstAt: 0, lastAt: 0, done: false }); this.save(); this.paint();
+  },
+  loop() {
+    clearInterval(this._iv);
+    this._iv = setInterval(() => { if (!this.running) { clearInterval(this._iv); this.paint(); return; } this.check(); this.paintClock(); }, 250);
+  },
+  // 타이머가 다 되면 멈추고 알림 (앱을 닫아 둔 사이에 끝났으면 끝난 시각으로 기록)
+  check() {
+    if (this.st.mode !== 'timer' || !this.running) return;
+    const goal = this.st.target * 1000;
+    if (this.elapsed() < goal) return;
+    const endAt = this.st.runAt + (goal - this.st.acc);
+    Object.assign(this.st, { acc: goal, runAt: 0, lastAt: endAt, done: true }); this.save(); this.paint();
+    const late = Date.now() - endAt > 60000;
+    if (!late) { this.beep(); navigator.vibrate?.([300, 150, 300, 150, 300]); }
+    toast(`⏰ 타이머 끝! (${durLabel(this.st.target)}) — 💾 기록을 눌러 저장하세요`, 6000);
+  },
+  record() {
+    if (!this.started) return toast('먼저 ▶ 시작을 눌러 시간을 재 주세요');
+    this.pause();
+    const sec = Math.round(this.elapsed() / 1000);
+    if (sec < 1) return this.reset();
+    const st = this.st, first = new Date(st.firstAt), last = new Date(st.lastAt || Date.now());
+    const log = { id: uid(), type: 'log', title: st.title.trim() || '(제목 없음)', note: st.note.trim(), date: ymd(first), start: hm(first), end: hm(last), seconds: sec, mode: st.mode };
+    upsert(log);
+    st.title = ''; st.note = ''; $('#tmTitle').value = ''; $('#tmNote').value = '';
+    this.reset();
+    toast(`💾 기록됨 · ${log.title} ${durLabel(sec)}`);
+  },
+  // 브라우저는 사용자가 누른 뒤에만 소리를 낼 수 있어서, 시작 버튼을 누를 때 미리 준비
+  unlockSound() { try { this.ac ||= new (window.AudioContext || window.webkitAudioContext)(); if (this.ac.state === 'suspended') this.ac.resume(); } catch { } },
+  beep() {
+    try {
+      this.unlockSound(); const ac = this.ac, t0 = ac.currentTime;
+      for (let i = 0; i < 3; i++) {
+        const o = ac.createOscillator(), g = ac.createGain(), t = t0 + i * 0.45;
+        o.frequency.value = 880; o.connect(g); g.connect(ac.destination);
+        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.4, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+        o.start(t); o.stop(t + 0.36);
+      }
+    } catch { }
+  },
+  shown() {   // 화면에 보일 초: 스톱워치는 지난 시간, 타이머는 남은 시간
+    const e = this.elapsed() / 1000;
+    return this.st.mode === 'timer' ? Math.ceil(Math.max(0, this.st.target - e)) : Math.floor(e);
+  },
+  paintClock() {
+    const txt = durClock(this.shown());
+    $('#tmDisplay').textContent = txt;
+    document.title = this.running ? `${this.st.mode === 'timer' ? '⏳' : '⏱️'} ${txt} · 내 플래너` : '내 플래너';
+    $('.nav [data-view=timer] span').textContent = this.running ? txt.replace(/^00:/, '') : '타이머';
+  },
+  paint(syncInputs = true) {
+    const st = this.st, timer = st.mode === 'timer';
+    $$('[data-tmode]').forEach(b => b.classList.toggle('active', b.dataset.tmode === st.mode));
+    $('#tmSet').hidden = !timer;
+    $('#tmSet').classList.toggle('locked', this.started);
+    $$('[data-min]').forEach(b => b.classList.toggle('active', +b.dataset.min * 60 === st.target));
+    if (syncInputs) { $('#tmH').value = Math.floor(st.target / 3600); $('#tmM').value = Math.floor(st.target % 3600 / 60); }
+    $('#tmH').disabled = $('#tmM').disabled = this.started;
+    $('#timerCard').classList.toggle('running', this.running);
+    $('#timerCard').classList.toggle('finished', !!st.done);
+    $('#tmStart').textContent = this.running ? '⏸ 일시정지' : this.started && !st.done ? '▶ 이어서' : '▶ 시작';
+    $('#tmStart').disabled = !!st.done;
+    const bits = [];
+    if (st.firstAt) bits.push(`${fmtDate(ymd(new Date(st.firstAt)))} ${hm(new Date(st.firstAt))} 시작`);
+    if (timer) bits.push(st.done ? '✅ 완료' : `목표 ${durLabel(st.target)}`);
+    if (timer && this.started) bits.push(`지난 시간 ${durClock(this.elapsed() / 1000)}`);
+    if (this.started && !this.running && !st.done) bits.push('일시정지됨');
+    $('#tmSub').textContent = bits.join(' · ') || '\u00a0';
+    this.paintClock();
+  }
+};
+
+function renderTimer() {
+  const logs = live('log').sort((a, b) => (b.date + (b.start || '')).localeCompare(a.date + (a.start || '')));
+  const today = ymd(new Date()), wk = weekStart(today), mon = today.slice(0, 7);
+  const sum = list => list.reduce((a, l) => a + (l.seconds || 0), 0);
+  const todayL = logs.filter(l => l.date === today);
+  // 오늘 무엇에 시간을 썼는지 (제목별 합계)
+  const byTitle = {};
+  for (const l of todayL) byTitle[l.title] = (byTitle[l.title] || 0) + (l.seconds || 0);
+  const top = Object.entries(byTitle).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  $('#tmStats').innerHTML = `
+    <div class="tm-stat"><span>오늘</span><b>${durLabel(sum(todayL))}</b></div>
+    <div class="tm-stat"><span>이번 주</span><b>${durLabel(sum(logs.filter(l => l.date >= wk && l.date <= today)))}</b></div>
+    <div class="tm-stat"><span>이번 달</span><b>${durLabel(sum(logs.filter(l => l.date.startsWith(mon))))}</b></div>` +
+    (top.length ? `<div class="tm-top">${top.map(([t, s]) => `<span>${esc(t)} <b>${durLabel(s)}</b></span>`).join('')}</div>` : '');
+  // 제목 자동 완성 (최근에 쓴 제목)
+  $('#tmTitles').innerHTML = [...new Set(logs.map(l => l.title).filter(t => t && t !== '(제목 없음)'))].slice(0, 20).map(t => `<option value="${esc(t)}">`).join('');
+  if (!logs.length) { $('#tmLogs').innerHTML = '<div class="empty">아직 기록이 없습니다. ▶ 시작을 눌러 시간을 재 보세요!</div>'; return; }
+  const shown = logs.slice(0, Timer.limit), days = new Map();
+  for (const l of shown) { if (!days.has(l.date)) days.set(l.date, []); days.get(l.date).push(l); }
+  $('#tmLogs').innerHTML = [...days].map(([day, list]) => `
+    <div class="log-day"><div class="log-date ${day === today ? 'is-today' : ''}"><span>${fmtDate(day)}${day === today ? ' · 오늘' : ''}</span><b>${durLabel(sum(logs.filter(l => l.date === day)))}</b></div>
+    ${list.map(l => `<div class="log-item" data-log="${l.id}">
+      <span class="time">${esc(l.start || '')}${l.end ? `<br>~${esc(l.end)}` : ''}</span>
+      <span class="body"><b>${{ timer: '⏳', stopwatch: '⏱️' }[l.mode] || '✍️'} ${esc(l.title)}</b>${l.note ? `<small>${esc(l.note)}</small>` : ''}</span>
+      <span class="dur">${durLabel(l.seconds)}</span></div>`).join('')}</div>`).join('') +
+    (logs.length > shown.length ? `<button id="tmMore" class="ghost wide">더 보기 (${logs.length - shown.length}개 더)</button>` : '');
+}
+
+// 기록 고치기 · 직접 추가
+let editingLog = null, logOrig = null;
+function openLog(l) {
+  editingLog = l;
+  const f = $('#logForm');
+  f.title.value = l?.title || ''; f.note.value = l?.note || '';
+  f.date.value = l?.date || ymd(new Date()); f.start.value = l?.start || ''; f.end.value = l?.end || '';
+  f.minutes.value = l ? Math.round((l.seconds || 0) / 60) : '';
+  logOrig = { minutes: f.minutes.value, start: f.start.value, end: f.end.value };
+  $('#logDialogTitle').textContent = l ? '시간 기록' : '시간 기록 직접 추가';
+  $('#logInfo').textContent = l ? `측정: ${durClock(l.seconds || 0)} · ${{ timer: '타이머', stopwatch: '스톱워치' }[l.mode] || '직접 입력'}` : '걸린 시간을 적거나, 시작·끝 시간을 적으면 자동으로 계산됩니다.';
+  $('#logDelete').hidden = !l;
+  $('#logDialog').returnValue = '';
+  $('#logDialog').showModal();
+}
+$('#logDialog').addEventListener('close', () => {
+  if ($('#logDialog').returnValue !== 'save') return;
+  const f = $('#logForm');
+  const toMin = v => { const [h, m] = v.split(':').map(Number); return h * 60 + m; };
+  const span = f.start.value && f.end.value ? ((toMin(f.end.value) - toMin(f.start.value) + 1440) % 1440) * 60 : null;   // 자정을 넘겨도 계산
+  let sec;
+  if (f.minutes.value !== logOrig.minutes && f.minutes.value !== '') sec = Math.max(0, Math.round(+f.minutes.value * 60));
+  else if ((f.start.value !== logOrig.start || f.end.value !== logOrig.end) && span !== null) sec = span;
+  else sec = editingLog ? editingLog.seconds || 0 : span ?? 0;
+  if (!editingLog && !sec) return toast('걸린 시간(분)이나 시작·끝 시간을 적어 주세요');
+  const l = editingLog ? { ...editingLog } : { id: uid(), type: 'log', mode: 'manual' };
+  Object.assign(l, { title: f.title.value.trim() || '(제목 없음)', note: f.note.value.trim(), date: f.date.value || ymd(new Date()), start: f.start.value, end: f.end.value, seconds: sec });
+  upsert(l);
+});
+$('#logDelete').onclick = () => { if (editingLog && confirm('이 기록을 삭제할까요?')) { removeItem(editingLog.id); $('#logDialog').close('deleted'); } };
+
+/* =========================================================
    설정
    ========================================================= */
 function renderSettingsInfo() {
@@ -2379,7 +2604,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', () => G.valid() && syncAll());
 
 (async function start() {
-  Ink.init();
+  Ink.init(); Timer.init();
   render(); renderSettingsInfo();   // 화면 먼저 그리고
   try {                              // 저장된 데이터 불러와서 다시 그림
     const s = await Promise.race([DB.get('state'), new Promise((_, rej) => setTimeout(() => rej(new Error('IndexedDB 응답 없음')), 5000))]);
